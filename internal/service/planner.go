@@ -122,59 +122,13 @@ func (s *Service) newTask(run *models.Run, batch *models.Batch, stage models.Sta
 	task := models.Task{RunID: run.ID, SnapshotID: run.SnapshotID, PortfolioID: run.PortfolioID, ReportDate: run.ReportDate,
 		SourceURI: run.PreparedURI, SourceVersion: run.SourceVersion, SourceETag: run.SourceETag,
 		CurvesURI: run.CurvesURI, EngineVersion: run.EngineVersion, Stage: stage, Attempt: attempt}
-	if batch != nil {
-		task.BatchID = batch.ID
-		task.IDsURI = batch.IDsURI
-		if stage == models.PV {
-			task.InputLinks = batch.CashflowLinks
-		}
-	}
+	task.BatchID = batch.ID
+	task.IDsURI = batch.IDsURI
 	task.ID = uuid.NewSHA1(uuid.NameSpaceURL, []byte(fmt.Sprintf("%s/%s/%s/%d", run.ID, task.BatchID, stage, attempt))).String()
-	bucket := s.cfg.CuratedBucket
-	directory := "cf_projection"
 	if stage == models.PV {
-		directory = "pv_results"
+		task.InputLinks = batch.CashflowLinks
+	} else {
+		task.OutputPrefix = s3.URI(s.cfg.CuratedBucket, fmt.Sprintf("cf_projection/run_id=%s/task_id=%s/", run.ID, task.ID))
 	}
-	if stage == models.Aggregate {
-		bucket = s.cfg.ArtifactsBucket
-		directory = "reports"
-	}
-	task.OutputPrefix = s3.URI(bucket, fmt.Sprintf("%s/run_id=%s/task_id=%s/", directory, run.ID, task.ID))
 	return task
-}
-
-func (s *Service) aggregate(ctx context.Context, run *models.Run) error {
-	batches, err := s.repo.ListBatches(ctx, run.ID)
-	if err != nil {
-		return err
-	}
-	if len(batches) == 0 {
-		return fmt.Errorf("aggregation has no batches")
-	}
-	for i := range batches {
-		batch := &batches[i]
-		if batch.Stage != models.Done {
-			return fmt.Errorf("aggregation contains unfinished batch %s", batch.ID)
-		}
-	}
-	uri := s3.URI(s.cfg.ArtifactsBucket, "runs/"+run.ID+"/manifests/batches.json")
-	if err := s.store.PutJSON(ctx, uri, batches); err != nil {
-		return err
-	}
-	return s.repo.WithinTx(ctx, func(ctx context.Context) error {
-		current, err := s.repo.LockRun(ctx, run.ID)
-		if err != nil {
-			return err
-		}
-		if current.State != models.Aggregating || current.TaskID != "" {
-			return nil
-		}
-		task := s.newTask(current, nil, models.Aggregate, 1)
-		task.BatchesURI = uri
-		current.TaskID = task.ID
-		if err := s.repo.AddTask(ctx, &task); err != nil {
-			return err
-		}
-		return s.repo.SaveRun(ctx, current)
-	})
 }

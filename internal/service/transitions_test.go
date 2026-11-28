@@ -14,7 +14,11 @@ import (
 )
 
 func success(task *models.Task) *events.Result {
-	return &events.Result{TaskID: task.ID, Status: "success", OutputLinks: []models.OutputLink{{URI: task.OutputPrefix + "result.parquet"}}, ReportLink: "s3://artifacts/report.pdf"}
+	result := &events.Result{TaskID: task.ID, Status: "success"}
+	if task.Stage == models.Cashflow {
+		result.OutputLinks = []models.OutputLink{{URI: task.OutputPrefix + "result.parquet"}}
+	}
+	return result
 }
 func apply(t *testing.T, s *Service, task *models.Task, event *events.Result) {
 	t.Helper()
@@ -48,8 +52,8 @@ func TestPreparedCallbackAloneStartsRunAndIsIdempotent(t *testing.T) {
 		t.Fatal("duplicate callback replanned snapshot")
 	}
 }
-func TestBatchPipelineAndAggregation(t *testing.T) {
-	s, r, store, pub := fixture(t, 2)
+func TestBatchPipelineFinishesAfterAllPVWrites(t *testing.T) {
+	s, r, _, pub := fixture(t, 2)
 	run := start(t, s)
 	cf := append([]models.Task{}, pub.tasks...)
 	if len(cf) != 2 || cf[0].SourceVersion != "version-1" || cf[0].SourceETag != "etag-1" {
@@ -58,28 +62,40 @@ func TestBatchPipelineAndAggregation(t *testing.T) {
 	apply(t, s, &cf[0], success(&cf[0]))
 	s.Tick(context.Background())
 	pv := pub.tasks[len(pub.tasks)-1]
-	if pv.Stage != models.PV || pv.BatchID != cf[0].BatchID || len(pv.InputLinks) != 1 {
+	if pv.Stage != models.PV || pv.BatchID != cf[0].BatchID || len(pv.InputLinks) != 1 || pv.OutputPrefix != "" {
 		t.Fatal("PV did not start independently with cashflow links")
 	}
 	apply(t, s, &pv, success(&pv))
-	if r.data.Runs[run.ID].State != models.Running {
-		t.Fatal("early aggregation")
+	if current := r.data.Runs[run.ID]; current.State != models.Running || current.ResultsReady {
+		t.Fatal("partial results marked ready")
 	}
 	apply(t, s, &cf[1], success(&cf[1]))
 	s.Tick(context.Background())
 	pv2 := pub.tasks[len(pub.tasks)-1]
 	apply(t, s, &pv2, success(&pv2))
-	if r.data.Runs[run.ID].State != models.Aggregating {
-		t.Fatal("barrier did not close")
+	if current := r.data.Runs[run.ID]; current.State != models.Succeeded || !current.ResultsReady {
+		t.Fatal("last PV confirmation did not make results ready")
 	}
 	s.Tick(context.Background())
-	agg := pub.tasks[len(pub.tasks)-1]
-	if agg.Stage != models.Aggregate || agg.BatchesURI == "" || store.manifests != 1 {
-		t.Fatal("missing aggregation manifest")
+	if len(pub.tasks) != 4 || len(r.data.Tasks) != 4 {
+		t.Fatal("a new task was created after PV")
 	}
-	apply(t, s, &agg, success(&agg))
-	if r.data.Runs[run.ID].State != models.Succeeded {
-		t.Fatal("run not completed")
+}
+
+func TestPVRejectsLegacyS3Success(t *testing.T) {
+	s, r, _, pub := fixture(t, 1)
+	run := start(t, s)
+	cashflow := &pub.tasks[0]
+	apply(t, s, cashflow, success(cashflow))
+	s.Tick(t.Context())
+	pv := &pub.tasks[1]
+	event := success(pv)
+	event.OutputLinks = []models.OutputLink{{URI: "s3://curated/legacy-pv.parquet"}}
+	if err := s.HandleResult(t.Context(), pv.Stage, event); !errors.Is(err, models.ErrInvalid) {
+		t.Fatalf("old S3 result: %v", err)
+	}
+	if r.data.Runs[run.ID].ResultsReady || r.data.Batches[pv.BatchID].Stage != models.PV {
+		t.Fatal("legacy event advanced the batch")
 	}
 }
 func TestRetriesFenceLateResultsAndStopAtLimit(t *testing.T) {
@@ -141,7 +157,7 @@ func TestDuplicateConcurrentResultsCreateOneNextTask(t *testing.T) {
 		t.Fatal("duplicate next tasks")
 	}
 }
-func TestConcurrentLastPVResultsOpenOneAggregation(t *testing.T) {
+func TestConcurrentLastPVResultsCompleteRun(t *testing.T) {
 	s, r, _, pub := fixture(t, 2)
 	run := start(t, s)
 	cf := append([]models.Task{}, pub.tasks...)
@@ -170,19 +186,13 @@ func TestConcurrentLastPVResultsOpenOneAggregation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if r.data.Runs[run.ID].State != models.Aggregating {
-		t.Fatal("last-batch barrier lost")
+	if current := r.data.Runs[run.ID]; current.State != models.Succeeded || !current.ResultsReady {
+		t.Fatal("last-batch completion lost")
 	}
 	s.Tick(context.Background())
 	s.Tick(context.Background())
-	count := 0
-	for _, task := range r.data.Tasks {
-		if task.Task.Stage == models.Aggregate {
-			count++
-		}
-	}
-	if count != 1 {
-		t.Fatal("aggregation created more than once", count)
+	if len(r.data.Tasks) != 4 || len(pub.tasks) != 4 {
+		t.Fatal("unexpected tasks after last PV confirmations")
 	}
 }
 func TestExecutionTimeoutAndRenewedLease(t *testing.T) {

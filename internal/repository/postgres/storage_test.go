@@ -61,14 +61,33 @@ func integrationRepo(t *testing.T) *Repository {
 			t.Error(closeErr)
 		}
 	})
-	migration, err := os.ReadFile("../../../migrations/0001_simple_state_machine.sql")
+	applyMigrations(t, repo)
+	if schemaErr := repo.CheckSchema(t.Context()); schemaErr != nil {
+		t.Fatal(schemaErr)
+	}
+	return repo
+}
+
+func applyMigrations(t *testing.T, repo *Repository) {
+	t.Helper()
+	root, err := os.OpenRoot("../../../migrations")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := repo.db.ExecContext(t.Context(), string(migration)); err != nil {
-		t.Fatal(err)
+	t.Cleanup(func() {
+		if closeErr := root.Close(); closeErr != nil {
+			t.Error(closeErr)
+		}
+	})
+	for _, file := range []string{"0001_simple_state_machine.sql", "0002_finish_on_pv.sql"} {
+		migration, readErr := root.ReadFile(file)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if _, execErr := repo.db.ExecContext(t.Context(), string(migration)); execErr != nil {
+			t.Fatal(execErr)
+		}
 	}
-	return repo
 }
 func TestPostgresStateAndOutbox(t *testing.T) {
 	r := integrationRepo(t)

@@ -3,7 +3,6 @@ package s3
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -75,13 +74,6 @@ func (c *Client) Resolve(ctx context.Context, snapshot string) (string, error) {
 		return "", fmt.Errorf("prepared object for snapshot %s not found", snapshot)
 	}
 	return URI(c.cfg.CuratedBucket, key), nil
-}
-func (c *Client) PutJSON(ctx context.Context, uri string, value any) error {
-	data, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
-	return c.put(ctx, uri, data, "application/json")
 }
 func (c *Client) put(ctx context.Context, uri string, data []byte, contentType string) error {
 	bucket, key, err := ParseURI(uri)

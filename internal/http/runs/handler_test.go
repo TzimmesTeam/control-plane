@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -31,6 +32,10 @@ func (f *fakeService) Prepared(_ context.Context, in *service.CreateRunInput) (*
 	return &models.Run{ID: "run"}, f.err
 }
 func (f *fakeService) GetRun(context.Context, string) (*models.Run, error) { return nil, f.err }
+func (f *fakeService) GetRunBySnapshot(_ context.Context, snapshot string) (*models.Run, error) {
+	f.snapshot = snapshot
+	return &models.Run{ID: "run", SnapshotID: snapshot, State: models.Running}, f.err
+}
 func (f *fakeService) ListRunBatches(context.Context, string) ([]models.Batch, error) {
 	return []models.Batch{}, f.err
 }
@@ -80,5 +85,22 @@ func TestErrorMapping(t *testing.T) {
 		if got.Code != tc.status || strings.Contains(got.Body.String(), "password") {
 			t.Fatal(got.Code, got.Body.String())
 		}
+	}
+}
+
+func TestLookupRunBySnapshot(t *testing.T) {
+	svc := &fakeService{}
+	got := request(t, svc, http.MethodGet, "/v1/runs?snapshot_id=ab12", "")
+	if got.Code != http.StatusOK || svc.snapshot != "ab12" || !strings.Contains(got.Body.String(), `"run_id":"run"`) {
+		t.Fatal(got.Code, got.Body.String(), svc.snapshot)
+	}
+	svc.err = models.ErrNotFound
+	got = request(t, svc, http.MethodGet, "/v1/runs?snapshot_id=unknown", "")
+	if got.Code != http.StatusNotFound || svc.snapshot != "unknown" {
+		t.Fatal(got.Code, got.Body.String(), svc.snapshot)
+	}
+	got = request(t, svc, http.MethodGet, "/v1/runs", "")
+	if got.Code != http.StatusBadRequest {
+		t.Fatal(got.Code, got.Body.String())
 	}
 }

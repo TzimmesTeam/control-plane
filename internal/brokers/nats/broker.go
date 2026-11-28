@@ -66,7 +66,7 @@ func (b *Broker) Ping(ctx context.Context) error {
 	return nil
 }
 func (b *Broker) Start(ctx, consumerCtx context.Context, handler EventHandler) error {
-	for _, stage := range []models.Stage{models.Cashflow, models.PV, models.Aggregate} {
+	for _, stage := range []models.Stage{models.Cashflow, models.PV} {
 		consumer, err := b.js.CreateOrUpdateConsumer(ctx, b.stream, jetstream.ConsumerConfig{
 			Durable: "control-plane-" + string(stage), FilterSubject: b.prefix + "." + string(stage) + ".events",
 			AckPolicy: jetstream.AckExplicitPolicy, MaxDeliver: -1, AckWait: time.Minute, MaxAckPending: 32,

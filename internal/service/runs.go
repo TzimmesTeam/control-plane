@@ -149,6 +149,12 @@ func (s *Service) applyDefaults(run *models.Run) {
 func (s *Service) GetRun(ctx context.Context, id string) (*models.Run, error) {
 	return s.repo.GetRun(ctx, id)
 }
+func (s *Service) GetRunBySnapshot(ctx context.Context, snapshot string) (*models.Run, error) {
+	if err := validSnapshot(snapshot); err != nil {
+		return nil, err
+	}
+	return s.GetRun(ctx, runID(snapshot))
+}
 func (s *Service) ListRunBatches(ctx context.Context, id string) ([]models.Batch, error) {
 	run, err := s.repo.GetRun(ctx, id)
 	if err != nil {

@@ -31,7 +31,6 @@ type Repository interface {
 type ObjectStore interface {
 	Resolve(context.Context, string) (string, error)
 	Plan(context.Context, *models.Run, int, int) ([]models.Batch, string, string, error)
-	PutJSON(context.Context, string, any) error
 }
 type Publisher interface {
 	PublishTask(context.Context, string, string, any) error
@@ -65,7 +64,7 @@ func NewService(log *slog.Logger, repo Repository, store ObjectStore, pub Publis
 	if cfg.BatchSize < 1 || cfg.MaxBatches < 1 || cfg.MaxAttempts < 1 || cfg.ScanInterval <= 0 || cfg.LeaseTTL <= 0 || cfg.PublishTimeout <= 0 || cfg.ArtifactsBucket == "" || cfg.CuratedBucket == "" {
 		return nil, fmt.Errorf("service: invalid settings")
 	}
-	for _, stage := range []models.Stage{models.Cashflow, models.PV, models.Aggregate} {
+	for _, stage := range []models.Stage{models.Cashflow, models.PV} {
 		if cfg.TaskSubjects[stage] == "" {
 			return nil, fmt.Errorf("service: missing subject for %s", stage)
 		}
@@ -113,16 +112,10 @@ func (s *Service) Tick(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		switch {
-		case run.Ready && run.PortfolioID != "" && (run.State == models.Waiting || run.State == models.Preparing && time.Now().After(run.PlanningUntil)):
-			err = s.prepare(ctx, run.ID)
-		case run.State == models.Aggregating && run.TaskID == "":
-			err = s.aggregate(ctx, run)
-		default:
-			err = nil
-		}
-		if err != nil {
-			s.log.Error("advance run", "run_id", run.ID, "error", err)
+		if run.Ready && run.PortfolioID != "" && (run.State == models.Waiting || run.State == models.Preparing && time.Now().After(run.PlanningUntil)) {
+			if prepareErr := s.prepare(ctx, run.ID); prepareErr != nil {
+				s.log.Error("prepare run", "run_id", run.ID, "error", prepareErr)
+			}
 		}
 	}
 	expired, err := s.repo.ExpiredTasks(ctx, 100)

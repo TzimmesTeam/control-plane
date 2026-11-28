@@ -42,7 +42,7 @@ func (r *Repository) FinishTask(ctx context.Context, id string) error {
 func (r *Repository) ClaimTasks(ctx context.Context, limit int, lease time.Duration) ([]models.Task, error) {
 	return listJSON[models.Task](ctx, r.q(ctx), `UPDATE cp_tasks SET state='publishing',lease_until=now()+$2::double precision*interval '1 second'
  WHERE id IN (SELECT t.id FROM cp_tasks t JOIN cp_runs r ON r.id=t.run_id
- WHERE r.body->>'state' IN ('running','aggregating') AND
+ WHERE r.body->>'state'='running' AND
  ((t.state='pending' AND t.available_at<=now()) OR (t.state='publishing' AND t.lease_until<now()))
  ORDER BY t.available_at,t.id LIMIT $1 FOR UPDATE OF t SKIP LOCKED) RETURNING payload`, limit, lease.Seconds())
 }
@@ -56,5 +56,5 @@ func (r *Repository) ReleaseTask(ctx context.Context, id string) error {
 }
 func (r *Repository) ExpiredTasks(ctx context.Context, limit int) ([]models.Task, error) {
 	return listJSON[models.Task](ctx, r.q(ctx), `SELECT t.payload FROM cp_tasks t JOIN cp_runs r ON r.id=t.run_id
- WHERE t.state='sent' AND t.lease_until<now() AND r.body->>'state' IN ('running','aggregating') ORDER BY t.lease_until LIMIT $1`, limit)
+ WHERE t.state='sent' AND t.lease_until<now() AND r.body->>'state'='running' ORDER BY t.lease_until LIMIT $1`, limit)
 }

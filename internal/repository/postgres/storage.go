@@ -42,6 +42,16 @@ func (r *Repository) CheckSchema(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("apply migrations/0001_simple_state_machine.sql before starting: %w", err)
 	}
+	var migrated bool
+	err = r.db.QueryRowContext(ctx, `SELECT EXISTS (
+ SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('cp_runs') AND conname='cp_runs_state_check'
+)`).Scan(&migrated)
+	if err != nil {
+		return fmt.Errorf("check PV migration: %w", err)
+	}
+	if !migrated {
+		return fmt.Errorf("apply migrations/0002_finish_on_pv.sql before starting")
+	}
 	return nil
 }
 func (r *Repository) q(ctx context.Context) querier {
@@ -146,7 +156,6 @@ func (r *Repository) ActiveRuns(ctx context.Context, limit int) ([]models.Run, e
 	return listJSON[models.Run](ctx, r.q(ctx), `SELECT body FROM cp_runs
  WHERE (body->>'state'='waiting' AND body->>'prepared'='true' AND coalesce(body->>'portfolio_id','')<>'')
  OR (body->>'state'='preparing' AND (body->>'planning_until')::timestamptz < now())
- OR (body->>'state'='aggregating' AND coalesce(body->>'task_id','')='')
  ORDER BY updated_at,id LIMIT $1`, limit)
 }
 func (r *Repository) SaveBatch(ctx context.Context, batch *models.Batch) error {

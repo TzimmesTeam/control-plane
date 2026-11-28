@@ -67,7 +67,7 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 		}
 	}()
 	subjects := map[models.Stage]string{}
-	for _, stage := range []models.Stage{models.Cashflow, models.PV, models.Aggregate} {
+	for _, stage := range []models.Stage{models.Cashflow, models.PV} {
 		subjects[stage] = cfg.NATS.Prefix + "." + string(stage) + ".tasks"
 	}
 	svc, err := service.NewService(log, repo, store, messaging, &service.Settings{

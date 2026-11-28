@@ -173,10 +173,9 @@ func (r *memoryRepo) ExpiredTasks(ctx context.Context, limit int) ([]models.Task
 }
 
 type fakeStore struct {
-	count     int
-	planErr   error
-	plans     int
-	manifests int
+	count   int
+	planErr error
+	plans   int
 }
 
 func (f *fakeStore) Resolve(context.Context, string) (string, error) {
@@ -193,7 +192,6 @@ func (f *fakeStore) Plan(ctx context.Context, run *models.Run, size, max int) ([
 	}
 	return out, "version-1", "etag-1", nil
 }
-func (f *fakeStore) PutJSON(context.Context, string, any) error { f.manifests++; return nil }
 
 type fakePublisher struct {
 	tasks     []models.Task
@@ -215,7 +213,7 @@ func fixture(t *testing.T, count int) (*Service, *memoryRepo, *fakeStore, *fakeP
 	repo := newMemory()
 	store := &fakeStore{count: count}
 	pub := &fakePublisher{}
-	svc, err := NewService(slog.New(slog.NewTextHandler(io.Discard, nil)), repo, store, pub, &Settings{BatchSize: 2, MaxBatches: 100, MaxAttempts: 3, ScanInterval: time.Second, LeaseTTL: time.Minute, PublishTimeout: time.Second, ArtifactsBucket: "artifacts", CuratedBucket: "curated", TaskSubjects: map[models.Stage]string{models.Cashflow: "cf", models.PV: "pv", models.Aggregate: "agg"}})
+	svc, err := NewService(slog.New(slog.NewTextHandler(io.Discard, nil)), repo, store, pub, &Settings{BatchSize: 2, MaxBatches: 100, MaxAttempts: 3, ScanInterval: time.Second, LeaseTTL: time.Minute, PublishTimeout: time.Second, ArtifactsBucket: "artifacts", CuratedBucket: "curated", TaskSubjects: map[models.Stage]string{models.Cashflow: "cf", models.PV: "pv"}})
 	if err != nil {
 		t.Fatal(err)
 	}
