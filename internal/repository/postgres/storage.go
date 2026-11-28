@@ -15,7 +15,7 @@ import (
 )
 
 type Repository struct{ db *sql.DB }
-type txKey struct{}
+type txKey struct{ repo *Repository }
 type querier interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
@@ -45,13 +45,14 @@ func (r *Repository) CheckSchema(ctx context.Context) error {
 	return nil
 }
 func (r *Repository) q(ctx context.Context) querier {
-	if tx, ok := ctx.Value(txKey{}).(*sql.Tx); ok {
+	if tx, ok := ctx.Value(txKey{repo: r}).(*sql.Tx); ok {
 		return tx
 	}
 	return r.db
 }
 func (r *Repository) WithinTx(ctx context.Context, fn func(context.Context) error) error {
-	if _, ok := ctx.Value(txKey{}).(*sql.Tx); ok {
+	key := txKey{repo: r}
+	if _, ok := ctx.Value(key).(*sql.Tx); ok {
 		return fn(ctx)
 	}
 	tx, err := r.db.BeginTx(ctx, nil)
@@ -59,7 +60,7 @@ func (r *Repository) WithinTx(ctx context.Context, fn func(context.Context) erro
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := fn(context.WithValue(ctx, txKey{}, tx)); err != nil {
+	if err := fn(context.WithValue(ctx, key, tx)); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -83,7 +84,7 @@ func listJSON[T any](ctx context.Context, q querier, query string, args ...any) 
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	result := make([]T, 0)
 	for rows.Next() {
 		var raw []byte
@@ -109,16 +110,18 @@ func (r *Repository) EnsureRun(ctx context.Context, id, snapshot string) error {
 	return err
 }
 func (r *Repository) GetRun(ctx context.Context, id string) (*models.Run, error) {
-	if _, err := uuid.Parse(id); err != nil {
+	parsed, err := uuid.Parse(id)
+	if err != nil {
 		return nil, models.ErrNotFound
 	}
-	return readJSON[models.Run](r.q(ctx).QueryRowContext(ctx, `SELECT body FROM cp_runs WHERE id=$1`, id))
+	return readJSON[models.Run](r.q(ctx).QueryRowContext(ctx, `SELECT body FROM cp_runs WHERE id=$1`, parsed.String()))
 }
 func (r *Repository) LockRun(ctx context.Context, id string) (*models.Run, error) {
-	if _, err := uuid.Parse(id); err != nil {
+	parsed, err := uuid.Parse(id)
+	if err != nil {
 		return nil, models.ErrNotFound
 	}
-	return readJSON[models.Run](r.q(ctx).QueryRowContext(ctx, `SELECT body FROM cp_runs WHERE id=$1 FOR UPDATE`, id))
+	return readJSON[models.Run](r.q(ctx).QueryRowContext(ctx, `SELECT body FROM cp_runs WHERE id=$1 FOR UPDATE`, parsed.String()))
 }
 func (r *Repository) SaveRun(ctx context.Context, run *models.Run) error {
 	run.UpdatedAt = time.Now().UTC()
@@ -126,8 +129,18 @@ func (r *Repository) SaveRun(ctx context.Context, run *models.Run) error {
 	if err != nil {
 		return err
 	}
-	_, err = r.q(ctx).ExecContext(ctx, `UPDATE cp_runs SET body=$2,updated_at=now() WHERE id=$1`, run.ID, string(body))
-	return err
+	result, err := r.q(ctx).ExecContext(ctx, `UPDATE cp_runs SET body=$2,updated_at=now() WHERE id=$1`, run.ID, string(body))
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		return models.ErrNotFound
+	}
+	return nil
 }
 func (r *Repository) ActiveRuns(ctx context.Context, limit int) ([]models.Run, error) {
 	return listJSON[models.Run](ctx, r.q(ctx), `SELECT body FROM cp_runs

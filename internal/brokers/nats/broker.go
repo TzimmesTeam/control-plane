@@ -17,7 +17,7 @@ import (
 )
 
 type EventHandler interface {
-	HandleResult(context.Context, models.Stage, events.Result) error
+	HandleResult(context.Context, models.Stage, *events.Result) error
 }
 type Broker struct {
 	nc        *natsgo.Conn
@@ -65,7 +65,7 @@ func (b *Broker) Ping(ctx context.Context) error {
 	}
 	return nil
 }
-func (b *Broker) Start(ctx context.Context, handler EventHandler) error {
+func (b *Broker) Start(ctx, consumerCtx context.Context, handler EventHandler) error {
 	for _, stage := range []models.Stage{models.Cashflow, models.PV, models.Aggregate} {
 		consumer, err := b.js.CreateOrUpdateConsumer(ctx, b.stream, jetstream.ConsumerConfig{
 			Durable: "control-plane-" + string(stage), FilterSubject: b.prefix + "." + string(stage) + ".events",
@@ -75,20 +75,20 @@ func (b *Broker) Start(ctx context.Context, handler EventHandler) error {
 			return err
 		}
 		cc, err := consumer.Consume(func(msg jetstream.Msg) {
-			handleCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			handleCtx, cancel := context.WithTimeout(consumerCtx, 30*time.Second)
 			defer cancel()
-			err := b.route(handleCtx, handler, stage, msg.Data())
+			routeErr := b.route(handleCtx, handler, stage, msg.Data())
 			var settle error
 			switch {
-			case errors.Is(err, models.ErrInvalid):
+			case errors.Is(routeErr, models.ErrInvalid):
 				settle = msg.Term()
-			case err != nil:
+			case routeErr != nil:
 				settle = msg.NakWithDelay(2 * time.Second)
 			default:
 				settle = msg.Ack()
 			}
-			if err != nil {
-				b.log.Error("handle worker result", "subject", msg.Subject(), "error", err)
+			if routeErr != nil {
+				b.log.Error("handle worker result", "subject", msg.Subject(), "error", routeErr)
 			}
 			if settle != nil {
 				b.log.Error("settle worker result", "error", settle)
@@ -112,7 +112,7 @@ func (b *Broker) route(ctx context.Context, handler EventHandler, stage models.S
 	if err := json.Unmarshal(data, &result); err != nil {
 		return fmt.Errorf("%w: malformed event JSON", models.ErrInvalid)
 	}
-	return handler.HandleResult(ctx, stage, result)
+	return handler.HandleResult(ctx, stage, &result)
 }
 func (b *Broker) Stop(ctx context.Context) error {
 	for _, cc := range b.consumers {

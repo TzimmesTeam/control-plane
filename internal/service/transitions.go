@@ -14,7 +14,7 @@ import (
 	"github.com/TzimmesTeam/control-plane/internal/storage/s3"
 )
 
-func (s *Service) HandleResult(ctx context.Context, stage models.Stage, event events.Result) error {
+func (s *Service) HandleResult(ctx context.Context, stage models.Stage, event *events.Result) error {
 	if _, err := uuid.Parse(event.TaskID); err != nil {
 		return fmt.Errorf("%w: invalid task_id", models.ErrInvalid)
 	}
@@ -38,9 +38,9 @@ func (s *Service) HandleResult(ctx context.Context, stage models.Stage, event ev
 	return s.transition(ctx, stage, event, false)
 }
 func (s *Service) expire(ctx context.Context, id string) error {
-	return s.transition(ctx, "", events.Result{TaskID: id, Status: "error", Error: "worker deadline exceeded"}, true)
+	return s.transition(ctx, "", &events.Result{TaskID: id, Status: "error", Error: "worker deadline exceeded"}, true)
 }
-func (s *Service) transition(ctx context.Context, stage models.Stage, event events.Result, expired bool) error {
+func (s *Service) transition(ctx context.Context, stage models.Stage, event *events.Result, expired bool) error {
 	return s.repo.WithinTx(ctx, func(ctx context.Context) error {
 		delivery, err := s.repo.GetTask(ctx, event.TaskID)
 		if errors.Is(err, models.ErrNotFound) {
@@ -57,7 +57,7 @@ func (s *Service) transition(ctx context.Context, stage models.Stage, event even
 		if err != nil {
 			return err
 		}
-		task := delivery.Task
+		task := &delivery.Task
 		if stage != "" && stage != task.Stage {
 			return fmt.Errorf("%w: event subject does not match task stage", models.ErrInvalid)
 		}
@@ -67,60 +67,70 @@ func (s *Service) transition(ctx context.Context, stage models.Stage, event even
 		if expired && (delivery.State != "sent" || time.Now().Before(delivery.LeaseUntil)) {
 			return nil
 		}
-		var batch *models.Batch
-		if task.Stage == models.Aggregate {
-			if run.State != models.Aggregating || run.TaskID != task.ID {
-				return nil
-			}
-		} else {
-			batch, err = s.repo.GetBatch(ctx, run.ID, task.BatchID)
-			if err != nil {
-				return err
-			}
-			if run.State != models.Running || batch.TaskID != task.ID || batch.Stage != task.Stage {
-				return nil
-			}
-		}
-		if err := s.repo.FinishTask(ctx, task.ID); err != nil {
-			return err
-		}
-		if event.Status == "error" {
-			return s.retry(ctx, run, batch, task, event.Error)
-		}
-		if batch == nil {
-			run.State = models.Succeeded
-			run.ReportLink = event.ReportLink
-			run.Error = ""
-			return s.repo.SaveRun(ctx, run)
-		}
-		batch.Error = ""
-		if task.Stage == models.Cashflow {
-			batch.CashflowLinks = event.OutputLinks
-			batch.Stage = models.PV
-			next := s.newTask(run, batch, models.PV, 1)
-			batch.TaskID = next.ID
-			if err := s.repo.AddTask(ctx, next); err != nil {
-				return err
-			}
-		} else {
-			batch.PVLinks = event.OutputLinks
-			batch.Stage = models.Done
-		}
-		if err := s.repo.SaveBatch(ctx, batch); err != nil {
-			return err
-		}
-		remaining, err := s.repo.RemainingBatches(ctx, run.ID)
-		if err != nil {
-			return err
-		}
-		if remaining == 0 {
-			run.State = models.Aggregating
-			return s.repo.SaveRun(ctx, run)
-		}
-		return nil
+		return s.finishCurrentTask(ctx, run, task, event)
 	})
 }
-func (s *Service) retry(ctx context.Context, run *models.Run, batch *models.Batch, task models.Task, reason string) error {
+
+func (s *Service) finishCurrentTask(ctx context.Context, run *models.Run, task *models.Task, event *events.Result) error {
+	batch, current, err := s.currentTaskBatch(ctx, run, task)
+	if err != nil || !current {
+		return err
+	}
+	if err := s.repo.FinishTask(ctx, task.ID); err != nil {
+		return err
+	}
+	return s.applyResult(ctx, run, batch, task, event)
+}
+
+func (s *Service) currentTaskBatch(ctx context.Context, run *models.Run, task *models.Task) (*models.Batch, bool, error) {
+	if task.Stage == models.Aggregate {
+		return nil, run.State == models.Aggregating && run.TaskID == task.ID, nil
+	}
+	batch, err := s.repo.GetBatch(ctx, run.ID, task.BatchID)
+	if err != nil {
+		return nil, false, err
+	}
+	return batch, run.State == models.Running && batch.TaskID == task.ID && batch.Stage == task.Stage, nil
+}
+
+func (s *Service) applyResult(ctx context.Context, run *models.Run, batch *models.Batch, task *models.Task, event *events.Result) error {
+	if event.Status == "error" {
+		return s.retry(ctx, run, batch, task, event.Error)
+	}
+	if batch == nil {
+		run.State = models.Succeeded
+		run.ReportLink = event.ReportLink
+		run.Error = ""
+		return s.repo.SaveRun(ctx, run)
+	}
+	batch.Error = ""
+	if task.Stage == models.Cashflow {
+		batch.CashflowLinks = event.OutputLinks
+		batch.Stage = models.PV
+		next := s.newTask(run, batch, models.PV, 1)
+		batch.TaskID = next.ID
+		if err := s.repo.AddTask(ctx, &next); err != nil {
+			return err
+		}
+	} else {
+		batch.PVLinks = event.OutputLinks
+		batch.Stage = models.Done
+	}
+	if err := s.repo.SaveBatch(ctx, batch); err != nil {
+		return err
+	}
+	remaining, err := s.repo.RemainingBatches(ctx, run.ID)
+	if err != nil {
+		return err
+	}
+	if remaining == 0 {
+		run.State = models.Aggregating
+		return s.repo.SaveRun(ctx, run)
+	}
+	return nil
+}
+
+func (s *Service) retry(ctx context.Context, run *models.Run, batch *models.Batch, task *models.Task, reason string) error {
 	if reason == "" {
 		reason = "worker reported error"
 	}
@@ -138,7 +148,7 @@ func (s *Service) retry(ctx context.Context, run *models.Run, batch *models.Batc
 	}
 	next := s.newTask(run, batch, task.Stage, task.Attempt+1)
 	next.BatchesURI = task.BatchesURI
-	if err := s.repo.AddTask(ctx, next); err != nil {
+	if err := s.repo.AddTask(ctx, &next); err != nil {
 		return err
 	}
 	if batch != nil {

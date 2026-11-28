@@ -31,19 +31,27 @@ func New(log *slog.Logger, cfg config.HTTP, routes Routes, checks map[string]Rea
 	})
 	routes.Register(engine)
 	engine.GET("/healthz", func(c *gin.Context) { c.Status(http.StatusOK) })
-	engine.GET("/readyz", func(c *gin.Context) {
-		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
-		defer cancel()
-		for name, check := range checks {
-			if err := check(ctx); err != nil {
-				log.Warn("dependency not ready", "dependency", name, "error", err)
-				c.Status(http.StatusServiceUnavailable)
-				return
-			}
-		}
-		c.Status(http.StatusOK)
-	})
+	ready := readinessHandler{log: log, checks: checks}
+	engine.GET("/readyz", ready.serve)
 	return &App{server: &http.Server{Addr: fmt.Sprintf(":%d", cfg.Port), Handler: engine, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute}}
+}
+
+type readinessHandler struct {
+	log    *slog.Logger
+	checks map[string]ReadinessCheck
+}
+
+func (h readinessHandler) serve(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+	defer cancel()
+	for name, check := range h.checks {
+		if err := check(ctx); err != nil {
+			h.log.Warn("dependency not ready", "dependency", name, "error", err)
+			c.Status(http.StatusServiceUnavailable)
+			return
+		}
+	}
+	c.Status(http.StatusOK)
 }
 func (a *App) Run() error {
 	err := a.server.ListenAndServe()
@@ -52,4 +60,9 @@ func (a *App) Run() error {
 	}
 	return err
 }
-func (a *App) Stop(ctx context.Context) error { return a.server.Shutdown(ctx) }
+func (a *App) Stop(ctx context.Context) error {
+	if err := a.server.Shutdown(ctx); err != nil {
+		return errors.Join(err, a.server.Close())
+	}
+	return nil
+}

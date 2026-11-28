@@ -21,13 +21,13 @@ type fakeService struct {
 	err      error
 }
 
-func (f *fakeService) CreateRun(_ context.Context, in service.CreateRunInput) (*models.Run, error) {
-	f.input = in
+func (f *fakeService) CreateRun(_ context.Context, in *service.CreateRunInput) (*models.Run, error) {
+	f.input = *in
 	return &models.Run{ID: "run", PlanningToken: "private-implementation-token"}, f.err
 }
-func (f *fakeService) Prepared(_ context.Context, in service.CreateRunInput) (*models.Run, error) {
+func (f *fakeService) Prepared(_ context.Context, in *service.CreateRunInput) (*models.Run, error) {
 	f.snapshot = in.SnapshotID
-	f.input = in
+	f.input = *in
 	return &models.Run{ID: "run"}, f.err
 }
 func (f *fakeService) GetRun(context.Context, string) (*models.Run, error) { return nil, f.err }
@@ -43,7 +43,7 @@ func request(t *testing.T, svc *fakeService, method, path, body string) *httptes
 	mux := gin.New()
 	NewHandler(slog.New(slog.NewTextHandler(io.Discard, nil)), svc).Register(mux)
 	response := httptest.NewRecorder()
-	mux.ServeHTTP(response, httptest.NewRequest(method, path, strings.NewReader(body)))
+	mux.ServeHTTP(response, httptest.NewRequestWithContext(t.Context(), method, path, strings.NewReader(body)))
 	return response
 }
 func TestPreparedCallbackAndRegistration(t *testing.T) {

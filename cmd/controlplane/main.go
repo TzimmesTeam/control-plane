@@ -16,7 +16,10 @@ func main() {
 
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
-	application, err := app.New(context.Background(), cfg, log)
+	stopCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	application, err := app.New(stopCtx, cfg, log)
 	if err != nil {
 		log.Error("failed to init app", slog.Any("error", err))
 		os.Exit(1)
@@ -24,29 +27,10 @@ func main() {
 
 	log.Info("application initialized")
 
-	stopCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	stopped := make(chan struct{})
-
-	go func() {
-		defer close(stopped)
-
-		<-stopCtx.Done()
-		log.Info("shutdown signal received")
-
-		if err := application.Stop(context.WithoutCancel(stopCtx)); err != nil {
-			log.Error("failed to stop app", slog.Any("error", err))
-			return
-		}
-
-		log.Info("application stopped")
-	}()
-
-	if err := application.Run(context.Background()); err != nil {
+	if err := application.Run(stopCtx); err != nil {
 		log.Error("application run failed", slog.Any("error", err))
 		os.Exit(1)
 	}
 
-	<-stopped
+	log.Info("application stopped")
 }

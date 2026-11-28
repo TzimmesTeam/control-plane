@@ -22,17 +22,21 @@ func integrationRepo(t *testing.T) *Repository {
 	if dsn == "" {
 		t.Skip("set TEST_POSTGRES_DSN to run PostgreSQL integration tests")
 	}
-	admin, err := sql.Open("postgres", dsn)
-	if err != nil {
-		t.Fatal(err)
+	admin, openErr := sql.Open("postgres", dsn)
+	if openErr != nil {
+		t.Fatal(openErr)
 	}
-	t.Cleanup(func() { admin.Close() })
+	t.Cleanup(func() {
+		if err := admin.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	schema := "cp_test_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	if _, err := admin.Exec(`CREATE SCHEMA ` + schema); err != nil {
+	if _, err := admin.ExecContext(context.WithoutCancel(t.Context()), `CREATE SCHEMA `+schema); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if _, err := admin.Exec(`DROP SCHEMA ` + schema + ` CASCADE`); err != nil {
+		if _, err := admin.ExecContext(context.WithoutCancel(t.Context()), `DROP SCHEMA `+schema+` CASCADE`); err != nil {
 			t.Error(err)
 		}
 	})
@@ -52,12 +56,16 @@ func integrationRepo(t *testing.T) *Repository {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { repo.Close() })
+	t.Cleanup(func() {
+		if closeErr := repo.Close(); closeErr != nil {
+			t.Error(closeErr)
+		}
+	})
 	migration, err := os.ReadFile("../../../migrations/0001_simple_state_machine.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := repo.db.Exec(string(migration)); err != nil {
+	if _, err := repo.db.ExecContext(t.Context(), string(migration)); err != nil {
 		t.Fatal(err)
 	}
 	return repo
@@ -73,8 +81,39 @@ func TestPostgresStateAndOutbox(t *testing.T) {
 	if err := r.EnsureRun(ctx, runID, "snapshot"); err != nil {
 		t.Fatal(err)
 	}
+	testOutboxRollback(t, ctx, r, runID, taskID)
+	testOutboxClaimAndAcknowledgement(t, ctx, r, runID, taskID)
+	testBatchProgress(t, ctx, r, runID, taskID)
+}
+
+func TestPostgresRunLookupAndMissingUpdate(t *testing.T) {
+	r := integrationRepo(t)
+	ctx := t.Context()
+	id := uuid.NewString()
+	if err := r.EnsureRun(ctx, id, "snapshot"); err != nil {
+		t.Fatal(err)
+	}
+	alias := "urn:uuid:" + id
+	run, err := r.GetRun(ctx, alias)
+	if err != nil || run.ID != id {
+		t.Fatalf("look up UUID alias: %v, %v", run, err)
+	}
+	if txErr := r.WithinTx(ctx, func(ctx context.Context) error {
+		_, lockErr := r.LockRun(ctx, alias)
+		return lockErr
+	}); txErr != nil {
+		t.Fatalf("lock UUID alias: %v", txErr)
+	}
+	run.ID = uuid.NewString()
+	if saveErr := r.SaveRun(ctx, run); !errors.Is(saveErr, models.ErrNotFound) {
+		t.Fatalf("save missing run: %v", saveErr)
+	}
+}
+
+func testOutboxRollback(t *testing.T, ctx context.Context, r *Repository, runID, taskID string) {
+	t.Helper()
 	sentinel := errors.New("rollback")
-	err := r.WithinTx(ctx, func(ctx context.Context) error {
+	txErr := r.WithinTx(ctx, func(ctx context.Context) error {
 		run, err := r.LockRun(ctx, runID)
 		if err != nil {
 			return err
@@ -83,13 +122,13 @@ func TestPostgresStateAndOutbox(t *testing.T) {
 		if err := r.SaveRun(ctx, run); err != nil {
 			return err
 		}
-		if err := r.AddTask(ctx, models.Task{ID: taskID, RunID: runID, Stage: models.Cashflow, Attempt: 1}); err != nil {
+		if err := r.AddTask(ctx, &models.Task{ID: taskID, RunID: runID, Stage: models.Cashflow, Attempt: 1}); err != nil {
 			return err
 		}
 		return sentinel
 	})
-	if !errors.Is(err, sentinel) {
-		t.Fatal(err)
+	if !errors.Is(txErr, sentinel) {
+		t.Fatal(txErr)
 	}
 	if _, err := r.GetTask(ctx, taskID); !errors.Is(err, models.ErrNotFound) {
 		t.Fatal("task survived rollback", err)
@@ -98,12 +137,20 @@ func TestPostgresStateAndOutbox(t *testing.T) {
 	if err != nil || run.State != models.Waiting {
 		t.Fatal("run survived rollback", err)
 	}
+}
+
+func testOutboxClaimAndAcknowledgement(t *testing.T, ctx context.Context, r *Repository, runID, taskID string) {
+	t.Helper()
+	run, loadErr := r.GetRun(ctx, runID)
+	if loadErr != nil {
+		t.Fatal(loadErr)
+	}
 	run.State = models.Running
 	if err := r.SaveRun(ctx, run); err != nil {
 		t.Fatal(err)
 	}
 	task := models.Task{ID: taskID, RunID: runID, Stage: models.Cashflow, Attempt: 1}
-	if err := r.AddTask(ctx, task); err != nil {
+	if err := r.AddTask(ctx, &task); err != nil {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup
@@ -138,6 +185,10 @@ func TestPostgresStateAndOutbox(t *testing.T) {
 	if err != nil || delivery.State != "done" {
 		t.Fatal("late publish acknowledgement reverted task", err)
 	}
+}
+
+func testBatchProgress(t *testing.T, ctx context.Context, r *Repository, runID, taskID string) {
+	t.Helper()
 	batch := models.Batch{ID: uuid.NewString(), RunID: runID, Seq: 1, Stage: models.PV, TaskID: taskID}
 	if err := r.SaveBatch(ctx, &batch); err != nil {
 		t.Fatal(err)

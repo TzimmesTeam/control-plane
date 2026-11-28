@@ -15,8 +15,8 @@ import (
 )
 
 type RunService interface {
-	CreateRun(context.Context, service.CreateRunInput) (*models.Run, error)
-	Prepared(context.Context, service.CreateRunInput) (*models.Run, error)
+	CreateRun(context.Context, *service.CreateRunInput) (*models.Run, error)
+	Prepared(context.Context, *service.CreateRunInput) (*models.Run, error)
 	GetRun(context.Context, string) (*models.Run, error)
 	ListRunBatches(context.Context, string) ([]models.Batch, error)
 	CancelRun(context.Context, string) (*models.Run, error)
@@ -52,7 +52,7 @@ func (h *Handler) create(c *gin.Context) {
 		h.reply(c, nil, models.ErrInvalid)
 		return
 	}
-	run, err := h.svc.CreateRun(c.Request.Context(), in)
+	run, err := h.svc.CreateRun(c.Request.Context(), &in)
 	h.reply(c, run, err)
 }
 func (h *Handler) prepared(c *gin.Context) {
@@ -61,7 +61,7 @@ func (h *Handler) prepared(c *gin.Context) {
 		h.reply(c, nil, models.ErrInvalid)
 		return
 	}
-	run, err := h.svc.Prepared(c.Request.Context(), in)
+	run, err := h.svc.Prepared(c.Request.Context(), &in)
 	h.reply(c, run, err)
 }
 func (h *Handler) get(c *gin.Context) {

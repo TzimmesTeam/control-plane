@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -32,7 +33,7 @@ type Client struct {
 	cfg Config
 }
 
-func New(cfg Config) (*Client, error) {
+func New(cfg *Config) (*Client, error) {
 	if cfg.PreparedKey != "" && !strings.Contains(cfg.PreparedKey, "{snapshot_id}") {
 		return nil, fmt.Errorf("prepared_key must contain {snapshot_id}")
 	}
@@ -40,7 +41,7 @@ func New(cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{mc: mc, cfg: cfg}, nil
+	return &Client{mc: mc, cfg: *cfg}, nil
 }
 func URI(bucket, key string) string { return "s3://" + bucket + "/" + key }
 func ParseURI(uri string) (string, string, error) {
@@ -108,14 +109,14 @@ func (c *Client) Plan(ctx context.Context, run *models.Run, batchSize, maxBatche
 		return nil, "", "", err
 	}
 	options := minio.GetObjectOptions{VersionID: info.VersionID}
-	if err := options.SetMatchETag(info.ETag); err != nil {
-		return nil, "", "", err
+	if matchErr := options.SetMatchETag(info.ETag); matchErr != nil {
+		return nil, "", "", matchErr
 	}
 	object, err := c.mc.GetObject(ctx, bucket, key, options)
 	if err != nil {
 		return nil, "", "", err
 	}
-	defer object.Close()
+	defer func() { _ = object.Close() }()
 	batches, err = planReader(ctx, run, object, info.Size, batchSize, maxBatches, c.cfg.ArtifactsBucket, c.put)
 	return batches, info.VersionID, info.ETag, err
 }
@@ -135,7 +136,7 @@ func planReader(ctx context.Context, run *models.Run, input io.ReaderAt, size in
 		return nil, fmt.Errorf("prepared Parquet must have an int64 deal_id column")
 	}
 	reader := parquet.NewGenericReader[dealRef](file)
-	defer reader.Close()
+	defer func() { _ = reader.Close() }()
 	batches = make([]models.Batch, 0)
 	rows := make([]dealRef, batchSize)
 	for {
@@ -143,29 +144,37 @@ func planReader(ctx context.Context, run *models.Run, input io.ReaderAt, size in
 			return nil, err
 		}
 		n, readErr := ioReadBatch(reader, rows)
-		if readErr != nil && readErr != io.EOF {
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
 			return nil, readErr
 		}
-		if n > 0 {
-			if len(batches) >= maxBatches {
-				return nil, fmt.Errorf("snapshot exceeds max_batches=%d", maxBatches)
-			}
-			seq := len(batches) + 1
-			id := uuid.NewSHA1(uuid.NameSpaceURL, []byte(fmt.Sprintf("%s/batch/%d", run.ID, seq))).String()
-			uri := URI(artifactsBucket, fmt.Sprintf("runs/%s/plans/%s/batches/seq=%d/ids.parquet", run.ID, run.PlanningToken, seq))
-			data, err := encodeIDs(rows[:n])
-			if err != nil {
-				return nil, err
-			}
-			if err := put(ctx, uri, data, "application/vnd.apache.parquet"); err != nil {
-				return nil, err
-			}
-			batches = append(batches, models.Batch{ID: id, RunID: run.ID, Seq: seq, DealCount: n, IDsURI: uri})
+		if n == 0 {
+			return batches, nil
 		}
-		if readErr == io.EOF {
+		if len(batches) >= maxBatches {
+			return nil, fmt.Errorf("snapshot exceeds max_batches=%d", maxBatches)
+		}
+		batch, writeErr := writeBatchIDs(ctx, run, rows[:n], len(batches)+1, artifactsBucket, put)
+		if writeErr != nil {
+			return nil, writeErr
+		}
+		batches = append(batches, batch)
+		if errors.Is(readErr, io.EOF) {
 			return batches, nil
 		}
 	}
+}
+
+func writeBatchIDs(ctx context.Context, run *models.Run, rows []dealRef, seq int, artifactsBucket string, put func(context.Context, string, []byte, string) error) (models.Batch, error) {
+	id := uuid.NewSHA1(uuid.NameSpaceURL, []byte(fmt.Sprintf("%s/batch/%d", run.ID, seq))).String()
+	uri := URI(artifactsBucket, fmt.Sprintf("runs/%s/plans/%s/batches/seq=%d/ids.parquet", run.ID, run.PlanningToken, seq))
+	data, err := encodeIDs(rows)
+	if err != nil {
+		return models.Batch{}, err
+	}
+	if err := put(ctx, uri, data, "application/vnd.apache.parquet"); err != nil {
+		return models.Batch{}, err
+	}
+	return models.Batch{ID: id, RunID: run.ID, Seq: seq, DealCount: len(rows), IDsURI: uri}, nil
 }
 
 func ioReadBatch(reader *parquet.GenericReader[dealRef], rows []dealRef) (int, error) {

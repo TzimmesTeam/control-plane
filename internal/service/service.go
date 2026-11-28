@@ -20,7 +20,7 @@ type Repository interface {
 	GetBatch(context.Context, string, string) (*models.Batch, error)
 	ListBatches(context.Context, string) ([]models.Batch, error)
 	RemainingBatches(context.Context, string) (int, error)
-	AddTask(context.Context, models.Task) error
+	AddTask(context.Context, *models.Task) error
 	GetTask(context.Context, string) (*models.Delivery, error)
 	FinishTask(context.Context, string) error
 	ClaimTasks(context.Context, int, time.Duration) ([]models.Task, error)
@@ -58,7 +58,7 @@ type Service struct {
 	log   *slog.Logger
 }
 
-func NewService(log *slog.Logger, repo Repository, store ObjectStore, pub Publisher, cfg Settings) (*Service, error) {
+func NewService(log *slog.Logger, repo Repository, store ObjectStore, pub Publisher, cfg *Settings) (*Service, error) {
 	if repo == nil || store == nil || pub == nil {
 		return nil, fmt.Errorf("service: missing dependency")
 	}
@@ -73,6 +73,12 @@ func NewService(log *slog.Logger, repo Repository, store ObjectStore, pub Publis
 	if log == nil {
 		log = slog.Default()
 	}
+	settings := *cfg
+	settings.setDefaults()
+	return &Service{repo: repo, store: store, pub: pub, cfg: settings, log: log}, nil
+}
+
+func (cfg *Settings) setDefaults() {
 	if cfg.DefaultPortfolioID == "" {
 		cfg.DefaultPortfolioID = "{snapshot_id}"
 	}
@@ -82,7 +88,6 @@ func NewService(log *slog.Logger, repo Repository, store ObjectStore, pub Publis
 	if cfg.DefaultCurvesURI == "" {
 		cfg.DefaultCurvesURI = "s3://" + cfg.CuratedBucket + "/curve_snapshots/default/curves.parquet"
 	}
-	return &Service{repo: repo, store: store, pub: pub, cfg: cfg, log: log}, nil
 }
 
 func (s *Service) Run(ctx context.Context) {
@@ -103,7 +108,8 @@ func (s *Service) Tick(ctx context.Context) {
 		s.log.Error("load active runs", "error", err)
 		return
 	}
-	for _, run := range runs {
+	for i := range runs {
+		run := &runs[i]
 		if ctx.Err() != nil {
 			return
 		}
@@ -123,7 +129,8 @@ func (s *Service) Tick(ctx context.Context) {
 	if err != nil {
 		s.log.Error("load expired tasks", "error", err)
 	} else {
-		for _, task := range expired {
+		for i := range expired {
+			task := &expired[i]
 			if err := s.expire(ctx, task.ID); err != nil {
 				s.log.Error("expire task", "task_id", task.ID, "error", err)
 			}

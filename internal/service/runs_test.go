@@ -12,7 +12,7 @@ import (
 func TestPreparedMetadataOverridesDefaults(t *testing.T) {
 	s, _, _, pub := fixture(t, 1)
 	in := CreateRunInput{SnapshotID: "ab12", PortfolioID: "real-portfolio", ReportDate: "2026-11-17", CurvesURI: "s3://curated/real-curves.parquet"}
-	run, err := s.Prepared(context.Background(), in)
+	run, err := s.Prepared(context.Background(), &in)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,7 +30,7 @@ func TestPartialMetadataAndConfiguredDefaults(t *testing.T) {
 	s.cfg.DefaultPortfolioID = "portfolio-{snapshot_id}"
 	s.cfg.DefaultReportDate = "2026-10-31"
 	s.cfg.DefaultCurvesURI = "s3://curated/configured-curves.parquet"
-	run, err := s.Prepared(context.Background(), CreateRunInput{SnapshotID: "ab12", ReportDate: "2026-11-17"})
+	run, err := s.Prepared(context.Background(), &CreateRunInput{SnapshotID: "ab12", ReportDate: "2026-11-17"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +39,7 @@ func TestPartialMetadataAndConfiguredDefaults(t *testing.T) {
 	}
 	s.cfg.DefaultReportDate = "2027-01-01"
 	s.cfg.DefaultCurvesURI = "s3://curated/new-default.parquet"
-	duplicate, err := s.Prepared(context.Background(), CreateRunInput{SnapshotID: "ab12"})
+	duplicate, err := s.Prepared(context.Background(), &CreateRunInput{SnapshotID: "ab12"})
 	if err != nil || duplicate.ReportDate != run.ReportDate || duplicate.CurvesURI != run.CurvesURI {
 		t.Fatal("duplicate recalculated saved metadata", duplicate, err)
 	}
@@ -47,12 +47,12 @@ func TestPartialMetadataAndConfiguredDefaults(t *testing.T) {
 
 func TestCallbackCanReplaceDefaultsBeforePlanning(t *testing.T) {
 	s, _, _, _ := fixture(t, 1)
-	run, err := s.CreateRun(context.Background(), CreateRunInput{SnapshotID: "ab12"})
+	run, err := s.CreateRun(context.Background(), &CreateRunInput{SnapshotID: "ab12"})
 	if err != nil || run.Ready || len(run.DefaultedFields) != 3 {
 		t.Fatal("optional registration failed", run, err)
 	}
 	in := CreateRunInput{SnapshotID: "ab12", PortfolioID: "p-real", ReportDate: "2026-11-17", CurvesURI: "s3://curated/real.parquet"}
-	updated, err := s.Prepared(context.Background(), in)
+	updated, err := s.Prepared(context.Background(), &in)
 	if err != nil || updated.ID != run.ID || !updated.Ready || updated.PortfolioID != in.PortfolioID || updated.ReportDate != in.ReportDate || updated.CurvesURI != in.CurvesURI || len(updated.DefaultedFields) != 0 {
 		t.Fatal("callback did not replace fallback", updated, err)
 	}
@@ -60,16 +60,16 @@ func TestCallbackCanReplaceDefaultsBeforePlanning(t *testing.T) {
 
 func TestStartedRunMetadataIsImmutable(t *testing.T) {
 	s, r, _, _ := fixture(t, 1)
-	run, err := s.Prepared(context.Background(), CreateRunInput{SnapshotID: "ab12"})
+	run, err := s.Prepared(context.Background(), &CreateRunInput{SnapshotID: "ab12"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	s.Tick(context.Background())
-	_, err = s.Prepared(context.Background(), CreateRunInput{SnapshotID: "ab12", ReportDate: "2026-11-17"})
+	_, err = s.Prepared(context.Background(), &CreateRunInput{SnapshotID: "ab12", ReportDate: "2026-11-17"})
 	if !errors.Is(err, models.ErrConflict) || r.data.Runs[run.ID].ReportDate != run.ReportDate {
 		t.Fatal("running parameters changed", err)
 	}
-	if _, err := s.Prepared(context.Background(), CreateRunInput{SnapshotID: "ab12"}); err != nil {
+	if _, err := s.Prepared(context.Background(), &CreateRunInput{SnapshotID: "ab12"}); err != nil {
 		t.Fatal("duplicate callback rejected", err)
 	}
 }
@@ -81,7 +81,7 @@ func TestInvalidOptionalMetadataRejectedWithoutCreatingRun(t *testing.T) {
 		{SnapshotID: "ab12", PortfolioID: " "},
 	} {
 		s, r, _, _ := fixture(t, 1)
-		if _, err := s.Prepared(context.Background(), in); !errors.Is(err, models.ErrInvalid) {
+		if _, err := s.Prepared(context.Background(), &in); !errors.Is(err, models.ErrInvalid) {
 			t.Fatal("invalid metadata accepted", in, err)
 		}
 		if len(r.data.Runs) != 0 {
@@ -93,7 +93,7 @@ func TestInvalidOptionalMetadataRejectedWithoutCreatingRun(t *testing.T) {
 func TestSnapshotOnlyCallbackPreservesExplicitRegistration(t *testing.T) {
 	s, _, _, _ := fixture(t, 1)
 	registered := register(t, s)
-	run, err := s.Prepared(context.Background(), CreateRunInput{SnapshotID: "ab12"})
+	run, err := s.Prepared(context.Background(), &CreateRunInput{SnapshotID: "ab12"})
 	if err != nil || run.PortfolioID != registered.PortfolioID || run.ReportDate != registered.ReportDate || run.CurvesURI != registered.CurvesURI || len(run.DefaultedFields) != 0 {
 		t.Fatal("callback replaced registered parameters", run, err)
 	}

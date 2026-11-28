@@ -11,14 +11,14 @@ import (
 	"github.com/TzimmesTeam/control-plane/internal/storage/s3"
 )
 
-func (s *Service) prepare(ctx context.Context, id string) error {
+func (s *Service) claimPreparation(ctx context.Context, id string) (*models.Run, error) {
 	var run *models.Run
 	err := s.repo.WithinTx(ctx, func(ctx context.Context) error {
 		current, err := s.repo.LockRun(ctx, id)
 		if err != nil {
 			return err
 		}
-		if !current.Ready || current.PortfolioID == "" || current.State != models.Waiting && !(current.State == models.Preparing && time.Now().After(current.PlanningUntil)) {
+		if !current.Ready || current.PortfolioID == "" || current.State != models.Waiting && (current.State != models.Preparing || !time.Now().After(current.PlanningUntil)) {
 			return nil
 		}
 		if current.PlanningAttempts >= s.cfg.MaxAttempts {
@@ -36,6 +36,11 @@ func (s *Service) prepare(ctx context.Context, id string) error {
 		run = current
 		return nil
 	})
+	return run, err
+}
+
+func (s *Service) prepare(ctx context.Context, id string) error {
+	run, err := s.claimPreparation(ctx, id)
 	if err != nil || run == nil {
 		return err
 	}
@@ -51,29 +56,32 @@ func (s *Service) prepare(ctx context.Context, id string) error {
 		batches, run.SourceVersion, run.SourceETag, err = s.store.Plan(planCtx, run, s.cfg.BatchSize, s.cfg.MaxBatches)
 	}
 	if err != nil {
-		cause := err
-		saveErr := s.repo.WithinTx(ctx, func(ctx context.Context) error {
-			current, err := s.repo.LockRun(ctx, id)
-			if err != nil {
-				return err
-			}
-			if current.State != models.Preparing || current.PlanningToken != run.PlanningToken {
-				return nil
-			}
-			current.State = models.Waiting
-			current.Error = cause.Error()
-			if current.PlanningAttempts >= s.cfg.MaxAttempts {
-				current.State = models.Failed
-			}
-			return s.repo.SaveRun(ctx, current)
-		})
-		if saveErr != nil {
-			return fmt.Errorf("prepare: %v; save failure: %w", cause, saveErr)
+		if saveErr := s.recordPreparationFailure(ctx, run, err); saveErr != nil {
+			return fmt.Errorf("prepare: %w; save failure: %w", err, saveErr)
 		}
-		return cause
+		return err
 	}
+	return s.savePreparedBatches(ctx, run, batches)
+}
+
+func (s *Service) recordPreparationFailure(ctx context.Context, run *models.Run, cause error) error {
 	return s.repo.WithinTx(ctx, func(ctx context.Context) error {
-		current, err := s.repo.LockRun(ctx, id)
+		current, err := s.repo.LockRun(ctx, run.ID)
+		if err != nil || current.State != models.Preparing || current.PlanningToken != run.PlanningToken {
+			return err
+		}
+		current.State = models.Waiting
+		current.Error = cause.Error()
+		if current.PlanningAttempts >= s.cfg.MaxAttempts {
+			current.State = models.Failed
+		}
+		return s.repo.SaveRun(ctx, current)
+	})
+}
+
+func (s *Service) savePreparedBatches(ctx context.Context, run *models.Run, batches []models.Batch) error {
+	return s.repo.WithinTx(ctx, func(ctx context.Context) error {
+		current, err := s.repo.LockRun(ctx, run.ID)
 		if err != nil {
 			return err
 		}
@@ -98,7 +106,7 @@ func (s *Service) prepare(ctx context.Context, id string) error {
 			if err := s.repo.SaveBatch(ctx, batch); err != nil {
 				return err
 			}
-			if err := s.repo.AddTask(ctx, task); err != nil {
+			if err := s.repo.AddTask(ctx, &task); err != nil {
 				return err
 			}
 		}
@@ -135,7 +143,7 @@ func (s *Service) newTask(run *models.Run, batch *models.Batch, stage models.Sta
 	return task
 }
 
-func (s *Service) aggregate(ctx context.Context, run models.Run) error {
+func (s *Service) aggregate(ctx context.Context, run *models.Run) error {
 	batches, err := s.repo.ListBatches(ctx, run.ID)
 	if err != nil {
 		return err
@@ -143,7 +151,8 @@ func (s *Service) aggregate(ctx context.Context, run models.Run) error {
 	if len(batches) == 0 {
 		return fmt.Errorf("aggregation has no batches")
 	}
-	for _, batch := range batches {
+	for i := range batches {
+		batch := &batches[i]
 		if batch.Stage != models.Done {
 			return fmt.Errorf("aggregation contains unfinished batch %s", batch.ID)
 		}
@@ -163,7 +172,7 @@ func (s *Service) aggregate(ctx context.Context, run models.Run) error {
 		task := s.newTask(current, nil, models.Aggregate, 1)
 		task.BatchesURI = uri
 		current.TaskID = task.ID
-		if err := s.repo.AddTask(ctx, task); err != nil {
+		if err := s.repo.AddTask(ctx, &task); err != nil {
 			return err
 		}
 		return s.repo.SaveRun(ctx, current)

@@ -40,10 +40,10 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 			_ = repo.Close()
 		}
 	}()
-	if err := repo.CheckSchema(ctx); err != nil {
-		return nil, err
+	if schemaErr := repo.CheckSchema(ctx); schemaErr != nil {
+		return nil, schemaErr
 	}
-	store, err := s3.New(s3.Config{
+	store, err := s3.New(&s3.Config{
 		Endpoint:        cfg.S3.Endpoint,
 		Region:          cfg.S3.Region,
 		AccessKey:       cfg.S3.AccessKey,
@@ -70,7 +70,7 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 	for _, stage := range []models.Stage{models.Cashflow, models.PV, models.Aggregate} {
 		subjects[stage] = cfg.NATS.Prefix + "." + string(stage) + ".tasks"
 	}
-	svc, err := service.NewService(log, repo, store, messaging, service.Settings{
+	svc, err := service.NewService(log, repo, store, messaging, &service.Settings{
 		BatchSize:          cfg.Run.BatchSize,
 		MaxBatches:         cfg.Run.MaxBatches,
 		MaxAttempts:        cfg.Run.MaxAttempts,
@@ -91,17 +91,19 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 	success = true
 	return &App{http: server, repo: repo, broker: messaging, service: svc, shutdown: cfg.HTTP.ShutdownTimeout, stop: make(chan struct{}), stopped: make(chan struct{})}, nil
 }
-func (a *App) Run(ctx context.Context) error {
+func (a *App) Run(ctx context.Context) (runErr error) {
 	defer close(a.stopped)
-	defer a.repo.Close()
+	defer func() { runErr = errors.Join(runErr, a.repo.Close()) }()
 	defer a.broker.Close()
 	bg, cancel := context.WithCancel(ctx)
 	defer cancel()
-	if err := a.broker.Start(bg, a.service); err != nil {
-		stopCtx, stop := context.WithTimeout(context.Background(), a.shutdown)
+	consumerCtx, cancelConsumers := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelConsumers()
+	if err := a.broker.Start(ctx, consumerCtx, a.service); err != nil {
+		cancelConsumers()
+		stopCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), a.shutdown)
 		defer stop()
-		_ = a.broker.Stop(stopCtx)
-		return err
+		return errors.Join(err, a.broker.Stop(stopCtx))
 	}
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -117,16 +119,19 @@ func (a *App) Run(ctx context.Context) error {
 	case <-a.stop:
 	case result = <-serverErr:
 	}
-	shutdownCtx, stop := context.WithTimeout(context.Background(), a.shutdown)
+	shutdownCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), a.shutdown)
 	defer stop()
 	cancel()
-	httpErr := a.http.Stop(shutdownCtx)
+	httpStopped := make(chan error, 1)
+	go func() { httpStopped <- a.http.Stop(shutdownCtx) }()
 	brokerErr := a.broker.Stop(shutdownCtx)
+	cancelConsumers()
+	httpErr := <-httpStopped
 	wg.Wait()
 	if result != nil {
-		return fmt.Errorf("HTTP server: %w", result)
+		result = fmt.Errorf("HTTP server: %w", result)
 	}
-	return errors.Join(httpErr, brokerErr)
+	return errors.Join(result, httpErr, brokerErr)
 }
 
 func (a *App) Stop(ctx context.Context) error {

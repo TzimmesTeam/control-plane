@@ -17,7 +17,7 @@ type fakeHandler struct {
 	stage models.Stage
 }
 
-func (f *fakeHandler) HandleResult(_ context.Context, stage models.Stage, _ events.Result) error {
+func (f *fakeHandler) HandleResult(_ context.Context, stage models.Stage, _ *events.Result) error {
 	if f.panic {
 		panic("failure")
 	}

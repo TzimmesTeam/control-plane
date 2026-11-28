@@ -10,7 +10,7 @@ import (
 	"github.com/TzimmesTeam/control-plane/internal/domain/models"
 )
 
-func (r *Repository) AddTask(ctx context.Context, task models.Task) error {
+func (r *Repository) AddTask(ctx context.Context, task *models.Task) error {
 	body, err := json.Marshal(task)
 	if err != nil {
 		return err
@@ -47,7 +47,6 @@ func (r *Repository) ClaimTasks(ctx context.Context, limit int, lease time.Durat
  ORDER BY t.available_at,t.id LIMIT $1 FOR UPDATE OF t SKIP LOCKED) RETURNING payload`, limit, lease.Seconds())
 }
 func (r *Repository) MarkSent(ctx context.Context, id string, lease time.Duration) error {
-	// A fast result can finish the task before the publish acknowledgement.
 	_, err := r.q(ctx).ExecContext(ctx, `UPDATE cp_tasks SET state='sent',lease_until=now()+$2::double precision*interval '1 second' WHERE id=$1 AND state='publishing'`, id, lease.Seconds())
 	return err
 }

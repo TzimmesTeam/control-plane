@@ -57,10 +57,12 @@ func TestPlanProjectsIDsAndWritesRealParquetBatches(t *testing.T) {
 		reader := parquet.NewGenericReader[idRow](bytes.NewReader(body))
 		rows := make([]idRow, 10)
 		n, err := reader.Read(rows)
-		if err != nil && err != io.EOF {
+		if err != nil && !errors.Is(err, io.EOF) {
 			t.Fatal(err)
 		}
-		reader.Close()
+		if closeErr := reader.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
 		for _, row := range rows[:n] {
 			ids = append(ids, row.ID)
 		}
@@ -98,7 +100,8 @@ func TestPlanRejectsInvalidParquetAndLimits(t *testing.T) {
 	}
 }
 func TestResolveSnapshotAcrossDatesAndRejectAmbiguity(t *testing.T) {
-	keys := []string{"source=x/ingest_date=2020-01-01/snapshot_id=ab12/deals.parquet", "source=x/ingest_date=2020-01-01/snapshot_id=ab123/deals.parquet"}
+	keys := make([]string, 0, 3)
+	keys = append(keys, "source=x/ingest_date=2020-01-01/snapshot_id=ab12/deals.parquet", "source=x/ingest_date=2020-01-01/snapshot_id=ab123/deals.parquet")
 	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		var body strings.Builder
 		fmt.Fprint(&body, `<ListBucketResult><Name>curated</Name><IsTruncated>false</IsTruncated>`)
@@ -108,7 +111,7 @@ func TestResolveSnapshotAcrossDatesAndRejectAmbiguity(t *testing.T) {
 		fmt.Fprint(&body, "</ListBucketResult>")
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/xml"}}, Body: io.NopCloser(strings.NewReader(body.String())), Request: r}, nil
 	})
-	client, err := New(Config{Endpoint: "localhost:9000", Region: "us-east-1", CuratedBucket: "curated", PreparedPrefix: "source=x/"})
+	client, err := New(&Config{Endpoint: "localhost:9000", Region: "us-east-1", CuratedBucket: "curated", PreparedPrefix: "source=x/"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,10 +136,10 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 func TestPreparedKeyMustIdentifySnapshot(t *testing.T) {
-	if _, err := New(Config{PreparedKey: "deals.parquet"}); err == nil {
+	if _, err := New(&Config{PreparedKey: "deals.parquet"}); err == nil {
 		t.Fatal("constant snapshot key accepted")
 	}
-	c, err := New(Config{Endpoint: "localhost:9000", PreparedKey: "snapshots/{snapshot_id}/deals.parquet", CuratedBucket: "curated"})
+	c, err := New(&Config{Endpoint: "localhost:9000", PreparedKey: "snapshots/{snapshot_id}/deals.parquet", CuratedBucket: "curated"})
 	if err != nil {
 		t.Fatal(err)
 	}

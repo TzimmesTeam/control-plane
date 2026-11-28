@@ -34,16 +34,16 @@ func validSnapshot(snapshot string) error {
 	}
 	return nil
 }
-func (s *Service) CreateRun(ctx context.Context, in CreateRunInput) (*models.Run, error) {
+func (s *Service) CreateRun(ctx context.Context, in *CreateRunInput) (*models.Run, error) {
 	return s.saveInput(ctx, in, false)
 }
 
 // Prepared accepts both the existing snapshot-only callback and optional metadata.
-func (s *Service) Prepared(ctx context.Context, in CreateRunInput) (*models.Run, error) {
+func (s *Service) Prepared(ctx context.Context, in *CreateRunInput) (*models.Run, error) {
 	return s.saveInput(ctx, in, true)
 }
 
-func validateInput(in CreateRunInput) error {
+func validateInput(in *CreateRunInput) error {
 	if err := validSnapshot(in.SnapshotID); err != nil {
 		return err
 	}
@@ -68,7 +68,7 @@ func validateInput(in CreateRunInput) error {
 	return nil
 }
 
-func (s *Service) saveInput(ctx context.Context, in CreateRunInput, ready bool) (*models.Run, error) {
+func (s *Service) saveInput(ctx context.Context, in *CreateRunInput, ready bool) (*models.Run, error) {
 	if err := validateInput(in); err != nil {
 		return nil, err
 	}
@@ -82,35 +82,15 @@ func (s *Service) saveInput(ctx context.Context, in CreateRunInput, ready bool) 
 		if err != nil {
 			return err
 		}
-		fields := []struct {
-			name     string
-			provided string
-			current  *string
-		}{
-			{"portfolio_id", in.PortfolioID, &run.PortfolioID},
-			{"report_dttm", in.ReportDate, &run.ReportDate},
-			{"curves_uri", in.CurvesURI, &run.CurvesURI},
-			{"prepared_uri", in.PreparedURI, &run.PreparedURI},
-			{"engine_version", in.EngineVersion, &run.EngineVersion},
-		}
-		for _, field := range fields {
-			if field.provided == "" {
-				continue
-			}
-			if *field.current != field.provided && (run.State != models.Waiting || *field.current != "" && !slices.Contains(run.DefaultedFields, field.name)) {
-				return fmt.Errorf("%w: %s differs from saved value", models.ErrConflict, field.name)
-			}
-			if run.State == models.Waiting {
-				*field.current = field.provided
-				run.DefaultedFields = slices.DeleteFunc(run.DefaultedFields, func(name string) bool { return name == field.name })
-			}
+		if err := mergeRunInput(run, in); err != nil {
+			return err
 		}
 		if run.State != models.Waiting {
 			result = run
 			return nil
 		}
 		s.applyDefaults(run)
-		if err := validateInput(CreateRunInput{SnapshotID: run.SnapshotID, PortfolioID: run.PortfolioID, ReportDate: run.ReportDate, CurvesURI: run.CurvesURI}); err != nil {
+		if err := validateInput(&CreateRunInput{SnapshotID: run.SnapshotID, PortfolioID: run.PortfolioID, ReportDate: run.ReportDate, CurvesURI: run.CurvesURI}); err != nil {
 			return err
 		}
 		if ready {
@@ -123,6 +103,33 @@ func (s *Service) saveInput(ctx context.Context, in CreateRunInput, ready bool) 
 		return nil
 	})
 	return result, err
+}
+
+func mergeRunInput(run *models.Run, in *CreateRunInput) error {
+	fields := []struct {
+		name     string
+		provided string
+		current  *string
+	}{
+		{"portfolio_id", in.PortfolioID, &run.PortfolioID},
+		{"report_dttm", in.ReportDate, &run.ReportDate},
+		{"curves_uri", in.CurvesURI, &run.CurvesURI},
+		{"prepared_uri", in.PreparedURI, &run.PreparedURI},
+		{"engine_version", in.EngineVersion, &run.EngineVersion},
+	}
+	for _, field := range fields {
+		if field.provided == "" {
+			continue
+		}
+		if *field.current != field.provided && (run.State != models.Waiting || *field.current != "" && !slices.Contains(run.DefaultedFields, field.name)) {
+			return fmt.Errorf("%w: %s differs from saved value", models.ErrConflict, field.name)
+		}
+		if run.State == models.Waiting {
+			*field.current = field.provided
+			run.DefaultedFields = slices.DeleteFunc(run.DefaultedFields, func(name string) bool { return name == field.name })
+		}
+	}
+	return nil
 }
 
 func (s *Service) applyDefaults(run *models.Run) {
@@ -143,10 +150,11 @@ func (s *Service) GetRun(ctx context.Context, id string) (*models.Run, error) {
 	return s.repo.GetRun(ctx, id)
 }
 func (s *Service) ListRunBatches(ctx context.Context, id string) ([]models.Batch, error) {
-	if _, err := s.repo.GetRun(ctx, id); err != nil {
+	run, err := s.repo.GetRun(ctx, id)
+	if err != nil {
 		return nil, err
 	}
-	return s.repo.ListBatches(ctx, id)
+	return s.repo.ListBatches(ctx, run.ID)
 }
 func (s *Service) CancelRun(ctx context.Context, id string) (*models.Run, error) {
 	var result *models.Run

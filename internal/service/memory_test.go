@@ -16,9 +16,9 @@ import (
 )
 
 type memoryState struct {
-	Runs    map[string]models.Run
-	Batches map[string]models.Batch
-	Tasks   map[string]models.Delivery
+	Runs    map[string]*models.Run
+	Batches map[string]*models.Batch
+	Tasks   map[string]*models.Delivery
 }
 type memoryRepo struct {
 	mu      sync.Mutex
@@ -33,7 +33,7 @@ func clone[T any](in T) T {
 	return out
 }
 func newMemory() *memoryRepo {
-	return &memoryRepo{data: memoryState{Runs: map[string]models.Run{}, Batches: map[string]models.Batch{}, Tasks: map[string]models.Delivery{}}}
+	return &memoryRepo{data: memoryState{Runs: map[string]*models.Run{}, Batches: map[string]*models.Batch{}, Tasks: map[string]*models.Delivery{}}}
 }
 func (r *memoryRepo) WithinTx(ctx context.Context, fn func(context.Context) error) error {
 	r.mu.Lock()
@@ -47,7 +47,7 @@ func (r *memoryRepo) WithinTx(ctx context.Context, fn func(context.Context) erro
 }
 func (r *memoryRepo) EnsureRun(ctx context.Context, id, snapshot string) error {
 	if _, ok := r.data.Runs[id]; !ok {
-		r.data.Runs[id] = models.Run{ID: id, SnapshotID: snapshot, State: models.Waiting}
+		r.data.Runs[id] = &models.Run{ID: id, SnapshotID: snapshot, State: models.Waiting}
 	}
 	return nil
 }
@@ -57,26 +57,26 @@ func (r *memoryRepo) GetRun(ctx context.Context, id string) (*models.Run, error)
 		return nil, models.ErrNotFound
 	}
 	v = clone(v)
-	return &v, nil
+	return v, nil
 }
 func (r *memoryRepo) LockRun(ctx context.Context, id string) (*models.Run, error) {
 	return r.GetRun(ctx, id)
 }
 func (r *memoryRepo) SaveRun(ctx context.Context, v *models.Run) error {
-	r.data.Runs[v.ID] = clone(*v)
+	r.data.Runs[v.ID] = clone(v)
 	return nil
 }
 func (r *memoryRepo) ActiveRuns(ctx context.Context, limit int) ([]models.Run, error) {
 	out := []models.Run{}
 	for _, v := range r.data.Runs {
 		if !v.State.Terminal() {
-			out = append(out, clone(v))
+			out = append(out, *clone(v))
 		}
 	}
 	return out, nil
 }
 func (r *memoryRepo) SaveBatch(ctx context.Context, v *models.Batch) error {
-	r.data.Batches[v.ID] = clone(*v)
+	r.data.Batches[v.ID] = clone(v)
 	return nil
 }
 func (r *memoryRepo) GetBatch(ctx context.Context, run, id string) (*models.Batch, error) {
@@ -85,13 +85,13 @@ func (r *memoryRepo) GetBatch(ctx context.Context, run, id string) (*models.Batc
 		return nil, models.ErrNotFound
 	}
 	v = clone(v)
-	return &v, nil
+	return v, nil
 }
 func (r *memoryRepo) ListBatches(ctx context.Context, run string) ([]models.Batch, error) {
 	out := []models.Batch{}
 	for _, v := range r.data.Batches {
 		if v.RunID == run {
-			out = append(out, clone(v))
+			out = append(out, *clone(v))
 		}
 	}
 	return out, nil
@@ -105,12 +105,12 @@ func (r *memoryRepo) RemainingBatches(ctx context.Context, run string) (int, err
 	}
 	return count, nil
 }
-func (r *memoryRepo) AddTask(ctx context.Context, v models.Task) error {
+func (r *memoryRepo) AddTask(ctx context.Context, v *models.Task) error {
 	if r.failAdd {
 		return errors.New("DB unavailable")
 	}
 	if _, ok := r.data.Tasks[v.ID]; !ok {
-		r.data.Tasks[v.ID] = models.Delivery{Task: clone(v), State: "pending"}
+		r.data.Tasks[v.ID] = &models.Delivery{Task: *clone(v), State: "pending"}
 	}
 	return nil
 }
@@ -120,19 +120,18 @@ func (r *memoryRepo) GetTask(ctx context.Context, id string) (*models.Delivery, 
 		return nil, models.ErrNotFound
 	}
 	v = clone(v)
-	return &v, nil
+	return v, nil
 }
 func (r *memoryRepo) FinishTask(ctx context.Context, id string) error {
 	v := r.data.Tasks[id]
 	v.State = "done"
-	r.data.Tasks[id] = v
 	return nil
 }
 func (r *memoryRepo) ClaimTasks(ctx context.Context, limit int, lease time.Duration) ([]models.Task, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	out := []models.Task{}
-	for id, v := range r.data.Tasks {
+	for _, v := range r.data.Tasks {
 		run := r.data.Runs[v.Task.RunID]
 		if run.State.Terminal() {
 			continue
@@ -140,7 +139,6 @@ func (r *memoryRepo) ClaimTasks(ctx context.Context, limit int, lease time.Durat
 		if v.State == "pending" || v.State == "publishing" && time.Now().After(v.LeaseUntil) {
 			v.State = "publishing"
 			v.LeaseUntil = time.Now().Add(lease)
-			r.data.Tasks[id] = v
 			out = append(out, clone(v.Task))
 			if len(out) == limit {
 				break
@@ -154,7 +152,6 @@ func (r *memoryRepo) MarkSent(ctx context.Context, id string, lease time.Duratio
 	if v.State == "publishing" {
 		v.State = "sent"
 		v.LeaseUntil = time.Now().Add(lease)
-		r.data.Tasks[id] = v
 	}
 	return nil
 }
@@ -162,7 +159,6 @@ func (r *memoryRepo) ReleaseTask(ctx context.Context, id string) error {
 	v := r.data.Tasks[id]
 	if v.State == "publishing" {
 		v.State = "pending"
-		r.data.Tasks[id] = v
 	}
 	return nil
 }
@@ -202,14 +198,14 @@ func (f *fakeStore) PutJSON(context.Context, string, any) error { f.manifests++;
 type fakePublisher struct {
 	tasks     []models.Task
 	err       error
-	onPublish func(models.Task)
+	onPublish func(*models.Task)
 }
 
 func (f *fakePublisher) PublishTask(ctx context.Context, subject, id string, value any) error {
 	task := value.(models.Task)
 	f.tasks = append(f.tasks, clone(task))
 	if f.onPublish != nil {
-		f.onPublish(task)
+		f.onPublish(&task)
 	}
 	return f.err
 }
@@ -219,7 +215,7 @@ func fixture(t *testing.T, count int) (*Service, *memoryRepo, *fakeStore, *fakeP
 	repo := newMemory()
 	store := &fakeStore{count: count}
 	pub := &fakePublisher{}
-	svc, err := NewService(slog.New(slog.NewTextHandler(io.Discard, nil)), repo, store, pub, Settings{BatchSize: 2, MaxBatches: 100, MaxAttempts: 3, ScanInterval: time.Second, LeaseTTL: time.Minute, PublishTimeout: time.Second, ArtifactsBucket: "artifacts", CuratedBucket: "curated", TaskSubjects: map[models.Stage]string{models.Cashflow: "cf", models.PV: "pv", models.Aggregate: "agg"}})
+	svc, err := NewService(slog.New(slog.NewTextHandler(io.Discard, nil)), repo, store, pub, &Settings{BatchSize: 2, MaxBatches: 100, MaxAttempts: 3, ScanInterval: time.Second, LeaseTTL: time.Minute, PublishTimeout: time.Second, ArtifactsBucket: "artifacts", CuratedBucket: "curated", TaskSubjects: map[models.Stage]string{models.Cashflow: "cf", models.PV: "pv", models.Aggregate: "agg"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +223,7 @@ func fixture(t *testing.T, count int) (*Service, *memoryRepo, *fakeStore, *fakeP
 }
 func register(t *testing.T, s *Service) *models.Run {
 	t.Helper()
-	run, err := s.CreateRun(context.Background(), CreateRunInput{SnapshotID: "ab12", PortfolioID: "portfolio-1", ReportDate: "2026-11-16", CurvesURI: "s3://curated/curves.parquet"})
+	run, err := s.CreateRun(context.Background(), &CreateRunInput{SnapshotID: "ab12", PortfolioID: "portfolio-1", ReportDate: "2026-11-16", CurvesURI: "s3://curated/curves.parquet"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -236,7 +232,7 @@ func register(t *testing.T, s *Service) *models.Run {
 func start(t *testing.T, s *Service) *models.Run {
 	t.Helper()
 	run := register(t, s)
-	if _, err := s.Prepared(context.Background(), CreateRunInput{SnapshotID: "ab12"}); err != nil {
+	if _, err := s.Prepared(context.Background(), &CreateRunInput{SnapshotID: "ab12"}); err != nil {
 		t.Fatal(err)
 	}
 	s.Tick(context.Background())
