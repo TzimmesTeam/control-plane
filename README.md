@@ -145,9 +145,3 @@ Control Plane подтверждает обработку события пос�
 ```sh
 docker compose exec cp-postgres psql -U postgres -d control_plane -v ON_ERROR_STOP=1 -f /docker-entrypoint-initdb.d/0002_finish_on_pv.sql
 ```
-
-## CI и релизы
-
-GitHub Actions запускает линтер, Go-тесты с детектором гонок и сборку Go и Docker для `linux/amd64` и `linux/arm64`. Линтер проверяет весь проект по правилам из `.golangci.yml`.
-
-Для выпуска подготовьте `docs/release/vX.Y.Z.md` по [шаблону](docs/release/template.md) и создайте аннотированный тег `vX.Y.Z`. Публикация образа в GHCR и создание GitHub Release выполняются по тегу после проверок.
