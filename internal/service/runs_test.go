@@ -16,12 +16,15 @@ func TestPreparedMetadataOverridesDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if run.PortfolioID != in.PortfolioID || run.ReportDate != in.ReportDate || run.CurvesURI != in.CurvesURI || len(run.DefaultedFields) != 0 {
+	if run.PortfolioID != in.PortfolioID || run.ReportDate != in.ReportDate || run.CurvesURI != "" || len(run.DefaultedFields) != 0 {
 		t.Fatal("metadata lost", run)
 	}
 	s.Tick(context.Background())
-	if len(pub.tasks) != 1 || pub.tasks[0].PortfolioID != in.PortfolioID || pub.tasks[0].ReportDate != in.ReportDate || pub.tasks[0].CurvesURI != in.CurvesURI {
+	if len(pub.tasks) != 1 || pub.tasks[0].PortfolioID != in.PortfolioID || pub.tasks[0].ReportDate != in.ReportDate || pub.tasks[0].CurvesURI != testCurvesURI {
 		t.Fatal("metadata not forwarded", pub.tasks)
+	}
+	if dates := s.curves.(*fakeCurveSource).dates; !slices.Equal(dates, []string{in.ReportDate}) {
+		t.Fatal("requested wrong snapshot date", dates)
 	}
 }
 
@@ -29,18 +32,16 @@ func TestPartialMetadataAndConfiguredDefaults(t *testing.T) {
 	s, _, _, _ := fixture(t, 1)
 	s.cfg.DefaultPortfolioID = "portfolio-{snapshot_id}"
 	s.cfg.DefaultReportDate = "2026-10-31"
-	s.cfg.DefaultCurvesURI = "s3://curated/configured-curves.parquet"
 	run, err := s.Prepared(context.Background(), &CreateRunInput{SnapshotID: "ab12", ReportDate: "2026-11-17"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if run.PortfolioID != "portfolio-ab12" || run.ReportDate != "2026-11-17" || run.CurvesURI != s.cfg.DefaultCurvesURI || len(run.DefaultedFields) != 2 || slices.Contains(run.DefaultedFields, "report_dttm") {
+	if run.PortfolioID != "portfolio-ab12" || run.ReportDate != "2026-11-17" || len(run.DefaultedFields) != 1 || slices.Contains(run.DefaultedFields, "report_dttm") {
 		t.Fatal("incorrect fallback", run)
 	}
 	s.cfg.DefaultReportDate = "2027-01-01"
-	s.cfg.DefaultCurvesURI = "s3://curated/new-default.parquet"
 	duplicate, err := s.Prepared(context.Background(), &CreateRunInput{SnapshotID: "ab12"})
-	if err != nil || duplicate.ReportDate != run.ReportDate || duplicate.CurvesURI != run.CurvesURI {
+	if err != nil || duplicate.ReportDate != run.ReportDate {
 		t.Fatal("duplicate recalculated saved metadata", duplicate, err)
 	}
 }
@@ -48,12 +49,12 @@ func TestPartialMetadataAndConfiguredDefaults(t *testing.T) {
 func TestCallbackCanReplaceDefaultsBeforePlanning(t *testing.T) {
 	s, _, _, _ := fixture(t, 1)
 	run, err := s.CreateRun(context.Background(), &CreateRunInput{SnapshotID: "ab12"})
-	if err != nil || run.Ready || len(run.DefaultedFields) != 3 {
+	if err != nil || run.Ready || len(run.DefaultedFields) != 2 {
 		t.Fatal("optional registration failed", run, err)
 	}
-	in := CreateRunInput{SnapshotID: "ab12", PortfolioID: "p-real", ReportDate: "2026-11-17", CurvesURI: "s3://curated/real.parquet"}
+	in := CreateRunInput{SnapshotID: "ab12", PortfolioID: "p-real", ReportDate: "2026-11-17"}
 	updated, err := s.Prepared(context.Background(), &in)
-	if err != nil || updated.ID != run.ID || !updated.Ready || updated.PortfolioID != in.PortfolioID || updated.ReportDate != in.ReportDate || updated.CurvesURI != in.CurvesURI || len(updated.DefaultedFields) != 0 {
+	if err != nil || updated.ID != run.ID || !updated.Ready || updated.PortfolioID != in.PortfolioID || updated.ReportDate != in.ReportDate || len(updated.DefaultedFields) != 0 {
 		t.Fatal("callback did not replace fallback", updated, err)
 	}
 }
@@ -94,7 +95,7 @@ func TestSnapshotOnlyCallbackPreservesExplicitRegistration(t *testing.T) {
 	s, _, _, _ := fixture(t, 1)
 	registered := register(t, s)
 	run, err := s.Prepared(context.Background(), &CreateRunInput{SnapshotID: "ab12"})
-	if err != nil || run.PortfolioID != registered.PortfolioID || run.ReportDate != registered.ReportDate || run.CurvesURI != registered.CurvesURI || len(run.DefaultedFields) != 0 {
+	if err != nil || run.PortfolioID != registered.PortfolioID || run.ReportDate != registered.ReportDate || len(run.DefaultedFields) != 0 {
 		t.Fatal("callback replaced registered parameters", run, err)
 	}
 }

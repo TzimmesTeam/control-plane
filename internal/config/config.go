@@ -30,10 +30,13 @@ type Config struct {
 		PreparedPrefix  string `yaml:"prepared_prefix" env:"S3_PREPARED_PREFIX" env-default:"source=core_banking/"`
 		PreparedKey     string `yaml:"prepared_key" env:"S3_PREPARED_KEY"`
 	} `yaml:"s3"`
+	Curves struct {
+		BaseURL string `yaml:"base_url" env:"CURVES_BASE_URL" env-default:"http://localhost:8090"`
+		Path    string `yaml:"path" env:"CURVES_PATH" env-default:"/api/v1/curves"`
+	} `yaml:"curves"`
 	Run struct {
 		DefaultPortfolioID string        `yaml:"default_portfolio_id" env:"RUN_DEFAULT_PORTFOLIO_ID" env-default:"{snapshot_id}"`
 		DefaultReportDate  string        `yaml:"default_report_dttm" env:"RUN_DEFAULT_REPORT_DTTM" env-default:"1970-01-01"`
-		DefaultCurvesURI   string        `yaml:"default_curves_uri" env:"RUN_DEFAULT_CURVES_URI" env-default:"s3://curated/curve_snapshots/default/curves.parquet"`
 		BatchSize          int           `yaml:"batch_size" env:"RUN_BATCH_SIZE" env-default:"10000"`
 		MaxBatches         int           `yaml:"max_batches" env:"RUN_MAX_BATCHES" env-default:"10000"`
 		MaxAttempts        int           `yaml:"max_attempts" env:"RUN_MAX_ATTEMPTS" env-default:"3"`

@@ -20,7 +20,7 @@ type CreateRunInput struct {
 	SnapshotID    string `json:"snapshot_id"`
 	PortfolioID   string `json:"portfolio_id,omitempty"`
 	ReportDate    string `json:"report_dttm,omitempty"`
-	CurvesURI     string `json:"curves_uri,omitempty"`
+	CurvesURI     string `json:"curves_uri,omitempty"` // Legacy request field. Curves are fetched during preparation.
 	PreparedURI   string `json:"prepared_uri,omitempty"`
 	EngineVersion string `json:"engine_version,omitempty"`
 }
@@ -90,7 +90,7 @@ func (s *Service) saveInput(ctx context.Context, in *CreateRunInput, ready bool)
 			return nil
 		}
 		s.applyDefaults(run)
-		if err := validateInput(&CreateRunInput{SnapshotID: run.SnapshotID, PortfolioID: run.PortfolioID, ReportDate: run.ReportDate, CurvesURI: run.CurvesURI}); err != nil {
+		if err := validateInput(&CreateRunInput{SnapshotID: run.SnapshotID, PortfolioID: run.PortfolioID, ReportDate: run.ReportDate}); err != nil {
 			return err
 		}
 		if ready {
@@ -113,7 +113,6 @@ func mergeRunInput(run *models.Run, in *CreateRunInput) error {
 	}{
 		{"portfolio_id", in.PortfolioID, &run.PortfolioID},
 		{"report_dttm", in.ReportDate, &run.ReportDate},
-		{"curves_uri", in.CurvesURI, &run.CurvesURI},
 		{"prepared_uri", in.PreparedURI, &run.PreparedURI},
 		{"engine_version", in.EngineVersion, &run.EngineVersion},
 	}
@@ -140,10 +139,6 @@ func (s *Service) applyDefaults(run *models.Run) {
 	if run.ReportDate == "" {
 		run.ReportDate = s.cfg.DefaultReportDate
 		run.DefaultedFields = append(run.DefaultedFields, "report_dttm")
-	}
-	if run.CurvesURI == "" {
-		run.CurvesURI = s.cfg.DefaultCurvesURI
-		run.DefaultedFields = append(run.DefaultedFields, "curves_uri")
 	}
 }
 func (s *Service) GetRun(ctx context.Context, id string) (*models.Run, error) {

@@ -17,15 +17,15 @@ import (
 )
 
 type EventHandler interface {
-	HandleResult(context.Context, models.Stage, *events.Result) error
+	HandleResult(context.Context, *events.Result) error
 }
 type Broker struct {
-	nc        *natsgo.Conn
-	js        jetstream.JetStream
-	stream    string
-	prefix    string
-	log       *slog.Logger
-	consumers []jetstream.ConsumeContext
+	nc       *natsgo.Conn
+	js       jetstream.JetStream
+	stream   string
+	prefix   string
+	log      *slog.Logger
+	consumer jetstream.ConsumeContext
 }
 
 func New(ctx context.Context, url, stream, prefix string, log *slog.Logger) (*Broker, error) {
@@ -66,42 +66,36 @@ func (b *Broker) Ping(ctx context.Context) error {
 	return nil
 }
 func (b *Broker) Start(ctx, consumerCtx context.Context, handler EventHandler) error {
-	for _, stage := range []models.Stage{models.Cashflow, models.PV} {
-		consumer, err := b.js.CreateOrUpdateConsumer(ctx, b.stream, jetstream.ConsumerConfig{
-			Durable: "control-plane-" + string(stage), FilterSubject: b.prefix + "." + string(stage) + ".events",
-			AckPolicy: jetstream.AckExplicitPolicy, MaxDeliver: -1, AckWait: time.Minute, MaxAckPending: 32,
-		})
-		if err != nil {
-			return err
-		}
-		cc, err := consumer.Consume(func(msg jetstream.Msg) {
-			handleCtx, cancel := context.WithTimeout(consumerCtx, 30*time.Second)
-			defer cancel()
-			routeErr := b.route(handleCtx, handler, stage, msg.Data())
-			var settle error
-			switch {
-			case errors.Is(routeErr, models.ErrInvalid):
-				settle = msg.Term()
-			case routeErr != nil:
-				settle = msg.NakWithDelay(2 * time.Second)
-			default:
-				settle = msg.Ack()
-			}
-			if routeErr != nil {
-				b.log.Error("handle worker result", "subject", msg.Subject(), "error", routeErr)
-			}
-			if settle != nil {
-				b.log.Error("settle worker result", "error", settle)
-			}
-		})
-		if err != nil {
-			return err
-		}
-		b.consumers = append(b.consumers, cc)
+	consumer, err := b.js.CreateOrUpdateConsumer(ctx, b.stream, jetstream.ConsumerConfig{
+		Durable: "control-plane-cashflow", FilterSubject: b.prefix + ".cashflow.events",
+		AckPolicy: jetstream.AckExplicitPolicy, MaxDeliver: -1, AckWait: time.Minute, MaxAckPending: 32,
+	})
+	if err != nil {
+		return err
 	}
-	return nil
+	b.consumer, err = consumer.Consume(func(msg jetstream.Msg) {
+		handleCtx, cancel := context.WithTimeout(consumerCtx, 30*time.Second)
+		defer cancel()
+		routeErr := b.route(handleCtx, handler, msg.Data())
+		var settle error
+		switch {
+		case errors.Is(routeErr, models.ErrInvalid):
+			settle = msg.Term()
+		case routeErr != nil:
+			settle = msg.NakWithDelay(2 * time.Second)
+		default:
+			settle = msg.Ack()
+		}
+		if routeErr != nil {
+			b.log.Error("handle worker result", "subject", msg.Subject(), "error", routeErr)
+		}
+		if settle != nil {
+			b.log.Error("settle worker result", "error", settle)
+		}
+	})
+	return err
 }
-func (b *Broker) route(ctx context.Context, handler EventHandler, stage models.Stage, data []byte) (err error) {
+func (b *Broker) route(ctx context.Context, handler EventHandler, data []byte) (err error) {
 	defer func() {
 		if value := recover(); value != nil {
 			b.log.Error("event handler panic", "panic", value, "stack", string(debug.Stack()))
@@ -112,22 +106,19 @@ func (b *Broker) route(ctx context.Context, handler EventHandler, stage models.S
 	if err := json.Unmarshal(data, &result); err != nil {
 		return fmt.Errorf("%w: malformed event JSON", models.ErrInvalid)
 	}
-	return handler.HandleResult(ctx, stage, &result)
+	return handler.HandleResult(ctx, &result)
 }
 func (b *Broker) Stop(ctx context.Context) error {
-	for _, cc := range b.consumers {
-		cc.Drain()
+	if b.consumer == nil {
+		return nil
 	}
-	for _, cc := range b.consumers {
-		select {
-		case <-cc.Closed():
-		case <-ctx.Done():
-			for _, c := range b.consumers {
-				c.Stop()
-			}
-			return ctx.Err()
-		}
+	b.consumer.Drain()
+	select {
+	case <-b.consumer.Closed():
+		return nil
+	case <-ctx.Done():
+		b.consumer.Stop()
+		return ctx.Err()
 	}
-	return nil
 }
 func (b *Broker) Close() { b.nc.Close() }

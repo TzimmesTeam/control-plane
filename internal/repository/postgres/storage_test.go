@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +18,16 @@ import (
 )
 
 func integrationRepo(t *testing.T) *Repository {
+	t.Helper()
+	repo := openIntegrationRepo(t)
+	applyMigrations(t, repo, "0001_simple_state_machine.sql", "0002_finish_on_pv.sql", "0003_single_cashflow_worker.sql")
+	if schemaErr := repo.CheckSchema(t.Context()); schemaErr != nil {
+		t.Fatal(schemaErr)
+	}
+	return repo
+}
+
+func openIntegrationRepo(t *testing.T) *Repository {
 	t.Helper()
 	dsn := os.Getenv("TEST_POSTGRES_DSN")
 	if dsn == "" {
@@ -61,14 +72,10 @@ func integrationRepo(t *testing.T) *Repository {
 			t.Error(closeErr)
 		}
 	})
-	applyMigrations(t, repo)
-	if schemaErr := repo.CheckSchema(t.Context()); schemaErr != nil {
-		t.Fatal(schemaErr)
-	}
 	return repo
 }
 
-func applyMigrations(t *testing.T, repo *Repository) {
+func applyMigrations(t *testing.T, repo *Repository, files ...string) {
 	t.Helper()
 	root, err := os.OpenRoot("../../../migrations")
 	if err != nil {
@@ -79,7 +86,7 @@ func applyMigrations(t *testing.T, repo *Repository) {
 			t.Error(closeErr)
 		}
 	})
-	for _, file := range []string{"0001_simple_state_machine.sql", "0002_finish_on_pv.sql"} {
+	for _, file := range files {
 		migration, readErr := root.ReadFile(file)
 		if readErr != nil {
 			t.Fatal(readErr)
@@ -89,6 +96,68 @@ func applyMigrations(t *testing.T, repo *Repository) {
 		}
 	}
 }
+
+func TestPostgresSingleWorkerMigration(t *testing.T) {
+	repo := openIntegrationRepo(t)
+	ctx := t.Context()
+	applyMigrations(t, repo, "0001_simple_state_machine.sql", "0002_finish_on_pv.sql")
+	if err := repo.CheckSchema(ctx); err == nil {
+		t.Fatal("startup accepted the two-worker schema")
+	}
+
+	for _, before := range []*models.Run{
+		{SnapshotID: "preparing", State: models.Preparing, Ready: true, CurvesURI: "s3://curated/old.parquet", PlanningToken: "old", PlanningAttempts: 1, DefaultedFields: []string{"curves_uri", "portfolio_id"}},
+		{SnapshotID: "running", State: models.Running, CurvesURI: "s3://curated/old.parquet"},
+		{SnapshotID: "completed", State: models.Succeeded, ResultsReady: true},
+	} {
+		before.ID = uuid.NewString()
+		if err := repo.EnsureRun(ctx, before.ID, before.SnapshotID); err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.SaveRun(ctx, before); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	applyMigrations(t, repo, "0003_single_cashflow_worker.sql")
+	if err := repo.CheckSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waiting := checkSingleWorkerRuns(t, repo)
+	waiting.State = models.Running
+	if err := repo.SaveRun(ctx, waiting); err == nil {
+		t.Fatal("running state without uploaded curves")
+	}
+	waiting.CurvesURI = "s3://curated/uploaded.parquet"
+	if err := repo.SaveRun(ctx, waiting); err != nil {
+		t.Fatal(err)
+	}
+	applyMigrations(t, repo, "0003_single_cashflow_worker.sql")
+	if run, err := repo.GetRun(ctx, waiting.ID); err != nil || run.State != models.Running {
+		t.Fatal("migration interrupted a new run on reapplication", run, err)
+	}
+}
+
+func checkSingleWorkerRuns(t *testing.T, repo *Repository) *models.Run {
+	t.Helper()
+	runs, err := listJSON[models.Run](t.Context(), repo.db, `SELECT body FROM cp_runs ORDER BY snapshot_id`)
+	if err != nil || len(runs) != 3 {
+		t.Fatal(runs, err)
+	}
+	if completed := &runs[0]; completed.State != models.Succeeded || !completed.ResultsReady {
+		t.Fatal("completed run changed", completed)
+	}
+	waiting := &runs[1]
+	if waiting.State != models.Waiting || !waiting.Ready || waiting.CurvesURI != "" || waiting.PlanningToken != "" || waiting.PlanningAttempts != 0 || !slices.Equal(waiting.DefaultedFields, []string{"portfolio_id"}) {
+		t.Fatal("old preparation did not reset", waiting)
+	}
+	if interrupted := &runs[2]; interrupted.State != models.Failed || interrupted.ResultsReady || interrupted.Error == "" {
+		t.Fatal("old running task survived the upgrade", interrupted)
+	}
+
+	return waiting
+}
+
 func TestPostgresStateAndOutbox(t *testing.T) {
 	r := integrationRepo(t)
 	ctx := context.Background()
@@ -129,6 +198,27 @@ func TestPostgresRunLookupAndMissingUpdate(t *testing.T) {
 	}
 }
 
+func TestPostgresListsRequestedRunBeforePreparedNotification(t *testing.T) {
+	repo := integrationRepo(t)
+	ctx := t.Context()
+	id := uuid.NewString()
+	if err := repo.EnsureRun(ctx, id, "snapshot"); err != nil {
+		t.Fatal(err)
+	}
+	run, err := repo.GetRun(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run.PortfolioID = run.SnapshotID
+	if saveErr := repo.SaveRun(ctx, run); saveErr != nil {
+		t.Fatal(saveErr)
+	}
+	active, err := repo.ActiveRuns(ctx, 10)
+	if err != nil || len(active) != 1 || active[0].ID != id || active[0].Ready {
+		t.Fatal("expected to pick up the request before a prepared notification", active, err)
+	}
+}
+
 func testOutboxRollback(t *testing.T, ctx context.Context, r *Repository, runID, taskID string) {
 	t.Helper()
 	sentinel := errors.New("rollback")
@@ -138,6 +228,7 @@ func testOutboxRollback(t *testing.T, ctx context.Context, r *Repository, runID,
 			return err
 		}
 		run.State = models.Running
+		run.CurvesURI = "s3://curated/curves.parquet"
 		if err := r.SaveRun(ctx, run); err != nil {
 			return err
 		}
@@ -165,6 +256,7 @@ func testOutboxClaimAndAcknowledgement(t *testing.T, ctx context.Context, r *Rep
 		t.Fatal(loadErr)
 	}
 	run.State = models.Running
+	run.CurvesURI = "s3://curated/curves.parquet"
 	if err := r.SaveRun(ctx, run); err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +300,7 @@ func testOutboxClaimAndAcknowledgement(t *testing.T, ctx context.Context, r *Rep
 
 func testBatchProgress(t *testing.T, ctx context.Context, r *Repository, runID, taskID string) {
 	t.Helper()
-	batch := models.Batch{ID: uuid.NewString(), RunID: runID, Seq: 1, Stage: models.PV, TaskID: taskID}
+	batch := models.Batch{ID: uuid.NewString(), RunID: runID, Seq: 1, Stage: models.Cashflow, TaskID: taskID}
 	if err := r.SaveBatch(ctx, &batch); err != nil {
 		t.Fatal(err)
 	}

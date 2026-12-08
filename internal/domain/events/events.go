@@ -1,10 +1,11 @@
 package events
 
-import "github.com/TzimmesTeam/control-plane/internal/domain/models"
+import "encoding/json"
 
 type Result struct {
-	TaskID      string              `json:"task_id"`
-	Status      string              `json:"status"`
-	OutputLinks []models.OutputLink `json:"output_links,omitempty"`
-	Error       string              `json:"error,omitempty"`
+	TaskID string `json:"task_id"`
+	Status string `json:"status"`
+	Error  string `json:"error,omitempty"`
+	// Legacy cashflow success messages contain links to intermediate results.
+	OutputLinks []json.RawMessage `json:"output_links,omitempty"`
 }

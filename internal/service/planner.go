@@ -3,12 +3,12 @@ package service
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/TzimmesTeam/control-plane/internal/domain/models"
-	"github.com/TzimmesTeam/control-plane/internal/storage/s3"
 )
 
 func (s *Service) claimPreparation(ctx context.Context, id string) (*models.Run, error) {
@@ -18,7 +18,7 @@ func (s *Service) claimPreparation(ctx context.Context, id string) (*models.Run,
 		if err != nil {
 			return err
 		}
-		if !current.Ready || current.PortfolioID == "" || current.State != models.Waiting && (current.State != models.Preparing || !time.Now().After(current.PlanningUntil)) {
+		if current.PortfolioID == "" || current.State != models.Waiting && (current.State != models.Preparing || !time.Now().After(current.PlanningUntil)) {
 			return nil
 		}
 		if current.PlanningAttempts >= s.cfg.MaxAttempts {
@@ -55,6 +55,9 @@ func (s *Service) prepare(ctx context.Context, id string) error {
 	if err == nil {
 		batches, run.SourceVersion, run.SourceETag, err = s.store.Plan(planCtx, run, s.cfg.BatchSize, s.cfg.MaxBatches)
 	}
+	if err == nil && len(batches) > 0 {
+		run.CurvesURI, err = s.prepareCurves(planCtx, run)
+	}
 	if err != nil {
 		if saveErr := s.recordPreparationFailure(ctx, run, err); saveErr != nil {
 			return fmt.Errorf("prepare: %w; save failure: %w", err, saveErr)
@@ -62,6 +65,22 @@ func (s *Service) prepare(ctx context.Context, id string) error {
 		return err
 	}
 	return s.savePreparedBatches(ctx, run, batches)
+}
+
+func (s *Service) prepareCurves(ctx context.Context, run *models.Run) (string, error) {
+	snapshotDate := run.ReportDate
+	if snapshotDate == defaultReportDate && slices.Contains(run.DefaultedFields, "report_dttm") {
+		snapshotDate = ""
+	}
+	data, err := s.curves.Fetch(ctx, snapshotDate)
+	if err != nil {
+		return "", fmt.Errorf("download curves: %w", err)
+	}
+	uri, err := s.store.SaveCurves(ctx, run, data)
+	if err != nil {
+		return "", fmt.Errorf("store curves: %w", err)
+	}
+	return uri, nil
 }
 
 func (s *Service) recordPreparationFailure(ctx context.Context, run *models.Run, cause error) error {
@@ -89,8 +108,10 @@ func (s *Service) savePreparedBatches(ctx context.Context, run *models.Run, batc
 			return nil
 		}
 		current.PreparedURI = run.PreparedURI
+		current.Ready = true
 		current.SourceVersion = run.SourceVersion
 		current.SourceETag = run.SourceETag
+		current.CurvesURI = run.CurvesURI
 		current.TotalBatches = len(batches)
 		current.TotalDeals = 0
 		current.State = models.Running
@@ -100,7 +121,7 @@ func (s *Service) savePreparedBatches(ctx context.Context, run *models.Run, batc
 		for i := range batches {
 			batch := &batches[i]
 			current.TotalDeals += batch.DealCount
-			task := s.newTask(current, batch, models.Cashflow, 1)
+			task := newTask(current, batch, 1)
 			batch.Stage = models.Cashflow
 			batch.TaskID = task.ID
 			if err := s.repo.SaveBatch(ctx, batch); err != nil {
@@ -118,17 +139,12 @@ func (s *Service) savePreparedBatches(ctx context.Context, run *models.Run, batc
 	})
 }
 
-func (s *Service) newTask(run *models.Run, batch *models.Batch, stage models.Stage, attempt int) models.Task {
-	task := models.Task{RunID: run.ID, SnapshotID: run.SnapshotID, PortfolioID: run.PortfolioID, ReportDate: run.ReportDate,
+func newTask(run *models.Run, batch *models.Batch, attempt int) models.Task {
+	id := uuid.NewSHA1(uuid.NameSpaceURL, []byte(fmt.Sprintf("%s/%s/%s/%d", run.ID, batch.ID, models.Cashflow, attempt))).String()
+	return models.Task{
+		ID: id, RunID: run.ID, BatchID: batch.ID, Stage: models.Cashflow, Attempt: attempt,
+		SnapshotID: run.SnapshotID, PortfolioID: run.PortfolioID, ReportDate: run.ReportDate,
 		SourceURI: run.PreparedURI, SourceVersion: run.SourceVersion, SourceETag: run.SourceETag,
-		CurvesURI: run.CurvesURI, EngineVersion: run.EngineVersion, Stage: stage, Attempt: attempt}
-	task.BatchID = batch.ID
-	task.IDsURI = batch.IDsURI
-	task.ID = uuid.NewSHA1(uuid.NameSpaceURL, []byte(fmt.Sprintf("%s/%s/%s/%d", run.ID, task.BatchID, stage, attempt))).String()
-	if stage == models.PV {
-		task.InputLinks = batch.CashflowLinks
-	} else {
-		task.OutputPrefix = s3.URI(s.cfg.CuratedBucket, fmt.Sprintf("cf_projection/run_id=%s/task_id=%s/", run.ID, task.ID))
+		IDsURI: batch.IDsURI, CurvesURI: run.CurvesURI, EngineVersion: run.EngineVersion,
 	}
-	return task
 }

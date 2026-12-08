@@ -31,6 +31,10 @@ type Repository interface {
 type ObjectStore interface {
 	Resolve(context.Context, string) (string, error)
 	Plan(context.Context, *models.Run, int, int) ([]models.Batch, string, string, error)
+	SaveCurves(context.Context, *models.Run, []byte) (string, error)
+}
+type CurveSource interface {
+	Fetch(ctx context.Context, snapshotDate string) ([]byte, error)
 }
 type Publisher interface {
 	PublishTask(context.Context, string, string, any) error
@@ -42,50 +46,42 @@ type Settings struct {
 	ScanInterval       time.Duration
 	LeaseTTL           time.Duration
 	PublishTimeout     time.Duration
-	ArtifactsBucket    string
-	CuratedBucket      string
-	TaskSubjects       map[models.Stage]string
+	TaskSubject        string
 	DefaultPortfolioID string
 	DefaultReportDate  string
-	DefaultCurvesURI   string
 }
 type Service struct {
-	repo  Repository
-	store ObjectStore
-	pub   Publisher
-	cfg   Settings
-	log   *slog.Logger
+	repo   Repository
+	store  ObjectStore
+	curves CurveSource
+	pub    Publisher
+	cfg    Settings
+	log    *slog.Logger
 }
 
-func NewService(log *slog.Logger, repo Repository, store ObjectStore, pub Publisher, cfg *Settings) (*Service, error) {
-	if repo == nil || store == nil || pub == nil {
+func NewService(log *slog.Logger, repo Repository, store ObjectStore, curves CurveSource, pub Publisher, cfg *Settings) (*Service, error) {
+	if repo == nil || store == nil || curves == nil || pub == nil {
 		return nil, fmt.Errorf("service: missing dependency")
 	}
-	if cfg.BatchSize < 1 || cfg.MaxBatches < 1 || cfg.MaxAttempts < 1 || cfg.ScanInterval <= 0 || cfg.LeaseTTL <= 0 || cfg.PublishTimeout <= 0 || cfg.ArtifactsBucket == "" || cfg.CuratedBucket == "" {
+	if cfg.BatchSize < 1 || cfg.MaxBatches < 1 || cfg.MaxAttempts < 1 || cfg.ScanInterval <= 0 || cfg.LeaseTTL <= 0 || cfg.PublishTimeout <= 0 || cfg.TaskSubject == "" {
 		return nil, fmt.Errorf("service: invalid settings")
-	}
-	for _, stage := range []models.Stage{models.Cashflow, models.PV} {
-		if cfg.TaskSubjects[stage] == "" {
-			return nil, fmt.Errorf("service: missing subject for %s", stage)
-		}
 	}
 	if log == nil {
 		log = slog.Default()
 	}
 	settings := *cfg
 	settings.setDefaults()
-	return &Service{repo: repo, store: store, pub: pub, cfg: settings, log: log}, nil
+	return &Service{repo: repo, store: store, curves: curves, pub: pub, cfg: settings, log: log}, nil
 }
+
+const defaultReportDate = "1970-01-01"
 
 func (cfg *Settings) setDefaults() {
 	if cfg.DefaultPortfolioID == "" {
 		cfg.DefaultPortfolioID = "{snapshot_id}"
 	}
 	if cfg.DefaultReportDate == "" {
-		cfg.DefaultReportDate = "1970-01-01"
-	}
-	if cfg.DefaultCurvesURI == "" {
-		cfg.DefaultCurvesURI = "s3://" + cfg.CuratedBucket + "/curve_snapshots/default/curves.parquet"
+		cfg.DefaultReportDate = defaultReportDate
 	}
 }
 
@@ -112,7 +108,7 @@ func (s *Service) Tick(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if run.Ready && run.PortfolioID != "" && (run.State == models.Waiting || run.State == models.Preparing && time.Now().After(run.PlanningUntil)) {
+		if run.PortfolioID != "" && (run.State == models.Waiting || run.State == models.Preparing && time.Now().After(run.PlanningUntil)) {
 			if prepareErr := s.prepare(ctx, run.ID); prepareErr != nil {
 				s.log.Error("prepare run", "run_id", run.ID, "error", prepareErr)
 			}
@@ -143,7 +139,7 @@ func (s *Service) dispatch(ctx context.Context) {
 		}
 		task := tasks[0]
 		publishCtx, cancel := context.WithTimeout(ctx, s.cfg.PublishTimeout)
-		err = s.pub.PublishTask(publishCtx, s.cfg.TaskSubjects[task.Stage], task.ID, task)
+		err = s.pub.PublishTask(publishCtx, s.cfg.TaskSubject, task.ID, task)
 		cancel()
 		if err == nil {
 			err = s.repo.MarkSent(ctx, task.ID, s.cfg.LeaseTTL)

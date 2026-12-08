@@ -17,10 +17,12 @@ s3:
   artifacts_bucket: "artifacts"
   prepared_prefix: "source=core_banking/"
   prepared_key: ""
+curves:
+  base_url: "http://localhost:8090"
+  path: "/api/v1/curves"
 run:
   default_portfolio_id: "{snapshot_id}"
   default_report_dttm: "1970-01-01"
-  default_curves_uri: "s3://curated/curve_snapshots/default/curves.parquet"
   batch_size: 10000
   max_batches: 10000
   max_attempts: 3

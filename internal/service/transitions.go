@@ -10,48 +10,24 @@ import (
 
 	"github.com/TzimmesTeam/control-plane/internal/domain/events"
 	"github.com/TzimmesTeam/control-plane/internal/domain/models"
-	"github.com/TzimmesTeam/control-plane/internal/storage/s3"
 )
 
-func (s *Service) HandleResult(ctx context.Context, stage models.Stage, event *events.Result) error {
+func (s *Service) HandleResult(ctx context.Context, event *events.Result) error {
 	if _, err := uuid.Parse(event.TaskID); err != nil {
 		return fmt.Errorf("%w: invalid task_id", models.ErrInvalid)
 	}
 	if event.Status != "success" && event.Status != "error" {
 		return fmt.Errorf("%w: status must be success or error", models.ErrInvalid)
 	}
-	if event.Status == "success" {
-		if err := validateSuccess(stage, event.OutputLinks); err != nil {
-			return err
-		}
+	if event.Status == "success" && len(event.OutputLinks) != 0 {
+		return fmt.Errorf("%w: success must confirm a database write without output_links", models.ErrInvalid)
 	}
-	return s.transition(ctx, stage, event, false)
-}
-
-func validateSuccess(stage models.Stage, links []models.OutputLink) error {
-	switch stage {
-	case models.PV:
-		if len(links) != 0 {
-			return fmt.Errorf("%w: PV success must confirm a database write without output_links", models.ErrInvalid)
-		}
-	case models.Cashflow:
-		if len(links) == 0 {
-			return fmt.Errorf("%w: missing output_links", models.ErrInvalid)
-		}
-		for _, link := range links {
-			if _, _, err := s3.ParseURI(link.URI); err != nil {
-				return fmt.Errorf("%w: invalid output link", models.ErrInvalid)
-			}
-		}
-	default:
-		return fmt.Errorf("%w: unknown worker stage", models.ErrInvalid)
-	}
-	return nil
+	return s.transition(ctx, event, false)
 }
 func (s *Service) expire(ctx context.Context, id string) error {
-	return s.transition(ctx, "", &events.Result{TaskID: id, Status: "error", Error: "worker deadline exceeded"}, true)
+	return s.transition(ctx, &events.Result{TaskID: id, Status: "error", Error: "worker deadline exceeded"}, true)
 }
-func (s *Service) transition(ctx context.Context, stage models.Stage, event *events.Result, expired bool) error {
+func (s *Service) transition(ctx context.Context, event *events.Result, expired bool) error {
 	return s.repo.WithinTx(ctx, func(ctx context.Context) error {
 		delivery, err := s.repo.GetTask(ctx, event.TaskID)
 		if errors.Is(err, models.ErrNotFound) {
@@ -68,22 +44,18 @@ func (s *Service) transition(ctx context.Context, stage models.Stage, event *eve
 		if err != nil {
 			return err
 		}
-		task := &delivery.Task
-		if stage != "" && stage != task.Stage {
-			return fmt.Errorf("%w: event subject does not match task stage", models.ErrInvalid)
-		}
-		if run.State.Terminal() || delivery.State == "done" {
+		if run.State != models.Running || delivery.State == "done" {
 			return nil
 		}
 		if expired && (delivery.State != "sent" || time.Now().Before(delivery.LeaseUntil)) {
 			return nil
 		}
-		return s.finishCurrentTask(ctx, run, task, event)
+		return s.finishCurrentTask(ctx, run, &delivery.Task, event)
 	})
 }
 
 func (s *Service) finishCurrentTask(ctx context.Context, run *models.Run, task *models.Task, event *events.Result) error {
-	if run.State != models.Running {
+	if task.Stage != models.Cashflow {
 		return nil
 	}
 	batch, err := s.repo.GetBatch(ctx, run.ID, task.BatchID)
@@ -104,16 +76,6 @@ func (s *Service) applyResult(ctx context.Context, run *models.Run, batch *model
 		return s.retry(ctx, run, batch, task, event.Error)
 	}
 	batch.Error = ""
-	if task.Stage == models.Cashflow {
-		batch.CashflowLinks = event.OutputLinks
-		batch.Stage = models.PV
-		next := s.newTask(run, batch, models.PV, 1)
-		batch.TaskID = next.ID
-		if err := s.repo.AddTask(ctx, &next); err != nil {
-			return err
-		}
-		return s.repo.SaveBatch(ctx, batch)
-	}
 	batch.Stage = models.Done
 	if err := s.repo.SaveBatch(ctx, batch); err != nil {
 		return err
@@ -145,7 +107,7 @@ func (s *Service) retry(ctx context.Context, run *models.Run, batch *models.Batc
 		}
 		return s.repo.SaveRun(ctx, run)
 	}
-	next := s.newTask(run, batch, task.Stage, task.Attempt+1)
+	next := newTask(run, batch, task.Attempt+1)
 	if err := s.repo.AddTask(ctx, &next); err != nil {
 		return err
 	}

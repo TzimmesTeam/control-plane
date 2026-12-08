@@ -84,6 +84,14 @@ func (c *Client) put(ctx context.Context, uri string, data []byte, contentType s
 	return err
 }
 
+func (c *Client) SaveCurves(ctx context.Context, run *models.Run, data []byte) (string, error) {
+	uri := URI(c.cfg.CuratedBucket, fmt.Sprintf("curve_snapshots/run_id=%s/plan=%s/curves.parquet", run.ID, run.PlanningToken))
+	if err := c.put(ctx, uri, data, "application/vnd.apache.parquet"); err != nil {
+		return "", err
+	}
+	return uri, nil
+}
+
 type dealRef struct {
 	ID *int64 `parquet:"deal_id,optional"`
 }

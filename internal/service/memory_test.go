@@ -173,9 +173,11 @@ func (r *memoryRepo) ExpiredTasks(ctx context.Context, limit int) ([]models.Task
 }
 
 type fakeStore struct {
-	count   int
-	planErr error
-	plans   int
+	count     int
+	planErr   error
+	plans     int
+	curvesErr error
+	curves    []byte
 }
 
 func (f *fakeStore) Resolve(context.Context, string) (string, error) {
@@ -193,14 +195,36 @@ func (f *fakeStore) Plan(ctx context.Context, run *models.Run, size, max int) ([
 	return out, "version-1", "etag-1", nil
 }
 
+const testCurvesURI = "s3://curated/curve_snapshots/test/curves.parquet"
+
+func (f *fakeStore) SaveCurves(_ context.Context, _ *models.Run, data []byte) (string, error) {
+	if f.curvesErr != nil {
+		return "", f.curvesErr
+	}
+	f.curves = data
+	return testCurvesURI, nil
+}
+
+type fakeCurveSource struct {
+	dates []string
+	err   error
+}
+
+func (f *fakeCurveSource) Fetch(_ context.Context, date string) ([]byte, error) {
+	f.dates = append(f.dates, date)
+	return []byte("curve parquet"), f.err
+}
+
 type fakePublisher struct {
 	tasks     []models.Task
+	subject   string
 	err       error
 	onPublish func(*models.Task)
 }
 
 func (f *fakePublisher) PublishTask(ctx context.Context, subject, id string, value any) error {
 	task := value.(models.Task)
+	f.subject = subject
 	f.tasks = append(f.tasks, clone(task))
 	if f.onPublish != nil {
 		f.onPublish(&task)
@@ -213,7 +237,10 @@ func fixture(t *testing.T, count int) (*Service, *memoryRepo, *fakeStore, *fakeP
 	repo := newMemory()
 	store := &fakeStore{count: count}
 	pub := &fakePublisher{}
-	svc, err := NewService(slog.New(slog.NewTextHandler(io.Discard, nil)), repo, store, pub, &Settings{BatchSize: 2, MaxBatches: 100, MaxAttempts: 3, ScanInterval: time.Second, LeaseTTL: time.Minute, PublishTimeout: time.Second, ArtifactsBucket: "artifacts", CuratedBucket: "curated", TaskSubjects: map[models.Stage]string{models.Cashflow: "cf", models.PV: "pv"}})
+	svc, err := NewService(slog.New(slog.NewTextHandler(io.Discard, nil)), repo, store, &fakeCurveSource{}, pub, &Settings{
+		BatchSize: 2, MaxBatches: 100, MaxAttempts: 3, ScanInterval: time.Second,
+		LeaseTTL: time.Minute, PublishTimeout: time.Second, TaskSubject: "calc.cashflow.tasks",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +248,7 @@ func fixture(t *testing.T, count int) (*Service, *memoryRepo, *fakeStore, *fakeP
 }
 func register(t *testing.T, s *Service) *models.Run {
 	t.Helper()
-	run, err := s.CreateRun(context.Background(), &CreateRunInput{SnapshotID: "ab12", PortfolioID: "portfolio-1", ReportDate: "2026-11-16", CurvesURI: "s3://curated/curves.parquet"})
+	run, err := s.CreateRun(context.Background(), &CreateRunInput{SnapshotID: "ab12", PortfolioID: "portfolio-1", ReportDate: "2026-11-16"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,9 +257,6 @@ func register(t *testing.T, s *Service) *models.Run {
 func start(t *testing.T, s *Service) *models.Run {
 	t.Helper()
 	run := register(t, s)
-	if _, err := s.Prepared(context.Background(), &CreateRunInput{SnapshotID: "ab12"}); err != nil {
-		t.Fatal(err)
-	}
 	s.Tick(context.Background())
 	return run
 }

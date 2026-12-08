@@ -11,7 +11,7 @@ import (
 	httpapp "github.com/TzimmesTeam/control-plane/internal/app/http"
 	broker "github.com/TzimmesTeam/control-plane/internal/brokers/nats"
 	"github.com/TzimmesTeam/control-plane/internal/config"
-	"github.com/TzimmesTeam/control-plane/internal/domain/models"
+	"github.com/TzimmesTeam/control-plane/internal/curves"
 	"github.com/TzimmesTeam/control-plane/internal/http/runs"
 	"github.com/TzimmesTeam/control-plane/internal/repository/postgres"
 	"github.com/TzimmesTeam/control-plane/internal/service"
@@ -30,6 +30,13 @@ type App struct {
 }
 
 func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error) {
+	if cfg.S3.CuratedBucket == "" || cfg.S3.ArtifactsBucket == "" {
+		return nil, fmt.Errorf("curated and artifacts buckets are required")
+	}
+	curveClient, err := curves.New(cfg.Curves.BaseURL, cfg.Curves.Path)
+	if err != nil {
+		return nil, err
+	}
 	repo, err := postgres.New(ctx, cfg.Database.DSN)
 	if err != nil {
 		return nil, err
@@ -66,23 +73,16 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 			messaging.Close()
 		}
 	}()
-	subjects := map[models.Stage]string{}
-	for _, stage := range []models.Stage{models.Cashflow, models.PV} {
-		subjects[stage] = cfg.NATS.Prefix + "." + string(stage) + ".tasks"
-	}
-	svc, err := service.NewService(log, repo, store, messaging, &service.Settings{
+	svc, err := service.NewService(log, repo, store, curveClient, messaging, &service.Settings{
 		BatchSize:          cfg.Run.BatchSize,
 		MaxBatches:         cfg.Run.MaxBatches,
 		MaxAttempts:        cfg.Run.MaxAttempts,
 		LeaseTTL:           cfg.Run.LeaseTTL,
 		ScanInterval:       cfg.Run.ScanInterval,
 		PublishTimeout:     cfg.Run.PublishTimeout,
-		ArtifactsBucket:    cfg.S3.ArtifactsBucket,
-		CuratedBucket:      cfg.S3.CuratedBucket,
-		TaskSubjects:       subjects,
+		TaskSubject:        cfg.NATS.Prefix + ".cashflow.tasks",
 		DefaultPortfolioID: cfg.Run.DefaultPortfolioID,
 		DefaultReportDate:  cfg.Run.DefaultReportDate,
-		DefaultCurvesURI:   cfg.Run.DefaultCurvesURI,
 	})
 	if err != nil {
 		return nil, err

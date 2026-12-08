@@ -28,7 +28,6 @@ type Stage string
 
 const (
 	Cashflow Stage = "cashflow"
-	PV       Stage = "pv"
 	Done     Stage = "done"
 )
 
@@ -56,37 +55,30 @@ type Run struct {
 	UpdatedAt        time.Time `json:"updated_at"`
 }
 type Batch struct {
-	ID            string       `json:"batch_id"`
-	RunID         string       `json:"run_id"`
-	Seq           int          `json:"seq"`
-	DealCount     int          `json:"deal_count"`
-	IDsURI        string       `json:"deal_ids_link"`
-	Stage         Stage        `json:"stage"`
-	TaskID        string       `json:"task_id"`
-	CashflowLinks []OutputLink `json:"cashflow_links,omitempty"`
-	Error         string       `json:"error,omitempty"`
+	ID        string `json:"batch_id"`
+	RunID     string `json:"run_id"`
+	Seq       int    `json:"seq"`
+	DealCount int    `json:"deal_count"`
+	IDsURI    string `json:"deal_ids_link"`
+	Stage     Stage  `json:"stage"`
+	TaskID    string `json:"task_id"`
+	Error     string `json:"error,omitempty"`
 }
-type OutputLink struct {
-	URI string `json:"uri"`
-}
-
 type Task struct {
-	ID            string       `json:"task_id"`
-	RunID         string       `json:"run_id"`
-	BatchID       string       `json:"batch_id"`
-	SnapshotID    string       `json:"snapshot_id"`
-	Stage         Stage        `json:"stage"`
-	Attempt       int          `json:"attempt"`
-	PortfolioID   string       `json:"portfolio_id"`
-	ReportDate    string       `json:"report_dttm"`
-	SourceURI     string       `json:"source_uri"`
-	SourceVersion string       `json:"source_version_id,omitempty"`
-	SourceETag    string       `json:"source_etag,omitempty"`
-	CurvesURI     string       `json:"curves_uri"`
-	EngineVersion string       `json:"engine_version,omitempty"`
-	IDsURI        string       `json:"deal_ids_link"`
-	InputLinks    []OutputLink `json:"input_links,omitempty"`
-	OutputPrefix  string       `json:"output_prefix,omitempty"`
+	ID            string `json:"task_id"`
+	RunID         string `json:"run_id"`
+	BatchID       string `json:"batch_id"`
+	SnapshotID    string `json:"snapshot_id"`
+	Stage         Stage  `json:"stage"`
+	Attempt       int    `json:"attempt"`
+	PortfolioID   string `json:"portfolio_id"`
+	ReportDate    string `json:"report_dttm"`
+	SourceURI     string `json:"source_uri"`
+	SourceVersion string `json:"source_version_id,omitempty"`
+	SourceETag    string `json:"source_etag,omitempty"`
+	CurvesURI     string `json:"curves_uri"`
+	EngineVersion string `json:"engine_version,omitempty"`
+	IDsURI        string `json:"deal_ids_link"`
 }
 type Delivery struct {
 	Task       Task

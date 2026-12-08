@@ -43,14 +43,13 @@ func (r *Repository) CheckSchema(ctx context.Context) error {
 		return fmt.Errorf("apply migrations/0001_simple_state_machine.sql before starting: %w", err)
 	}
 	var migrated bool
-	err = r.db.QueryRowContext(ctx, `SELECT EXISTS (
- SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('cp_runs') AND conname='cp_runs_state_check'
-)`).Scan(&migrated)
+	err = r.db.QueryRowContext(ctx, `SELECT count(*)=2 FROM pg_constraint
+ WHERE conrelid=to_regclass('cp_runs') AND conname IN ('cp_runs_state_check','cp_runs_running_curves_check')`).Scan(&migrated)
 	if err != nil {
-		return fmt.Errorf("check PV migration: %w", err)
+		return fmt.Errorf("check run migrations: %w", err)
 	}
 	if !migrated {
-		return fmt.Errorf("apply migrations/0002_finish_on_pv.sql before starting")
+		return fmt.Errorf("apply migrations through 0003_single_cashflow_worker.sql before starting")
 	}
 	return nil
 }
@@ -154,7 +153,7 @@ func (r *Repository) SaveRun(ctx context.Context, run *models.Run) error {
 }
 func (r *Repository) ActiveRuns(ctx context.Context, limit int) ([]models.Run, error) {
 	return listJSON[models.Run](ctx, r.q(ctx), `SELECT body FROM cp_runs
- WHERE (body->>'state'='waiting' AND body->>'prepared'='true' AND coalesce(body->>'portfolio_id','')<>'')
+ WHERE (body->>'state'='waiting' AND coalesce(body->>'portfolio_id','')<>'')
  OR (body->>'state'='preparing' AND (body->>'planning_until')::timestamptz < now())
  ORDER BY updated_at,id LIMIT $1`, limit)
 }
