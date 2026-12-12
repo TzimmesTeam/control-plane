@@ -39,7 +39,7 @@ type CurveSource interface {
 	Fetch(ctx context.Context, snapshotDate string) ([]byte, error)
 }
 type Publisher interface {
-	PublishTask(context.Context, string, string, any) error
+	PublishTask(context.Context, string, *models.Task) error
 }
 type Settings struct {
 	BatchSize          int
@@ -164,7 +164,7 @@ func (s *Service) dispatch(ctx context.Context) {
 		if task.ContractVersion == models.ContractV2 {
 			subject = s.cfg.TaskSubjectV2
 		}
-		err = s.pub.PublishTask(publishCtx, subject, task.ID, task)
+		err = s.pub.PublishTask(publishCtx, subject, &task)
 		cancel()
 		if err == nil {
 			queueTTL := s.cfg.LeaseTTL

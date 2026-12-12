@@ -87,7 +87,7 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 		ScanInterval:       cfg.Run.ScanInterval,
 		PublishTimeout:     cfg.Run.PublishTimeout,
 		TaskSubject:        cfg.NATS.Prefix + ".cashflow.tasks",
-		TaskSubjectV2:      cfg.NATS.Prefix + ".cashflow.v2.tasks",
+		TaskSubjectV2:      broker.RowGroupSubject(cfg.NATS.Prefix, cfg.NATS.Protobuf),
 		ContractV2:         cfg.Run.ContractV2,
 		DefaultPortfolioID: cfg.Run.DefaultPortfolioID,
 		DefaultReportDate:  cfg.Run.DefaultReportDate,

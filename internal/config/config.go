@@ -16,9 +16,10 @@ type Config struct {
 		DSN string `yaml:"dsn" env:"DB_DSN" env-default:"postgres://postgres:postgres@localhost:5432/control_plane?sslmode=disable"`
 	} `yaml:"database"`
 	NATS struct {
-		URL    string `yaml:"url" env:"NATS_URL" env-default:"nats://localhost:4222"`
-		Stream string `yaml:"stream" env:"NATS_STREAM" env-default:"CONTROL_PLANE"`
-		Prefix string `yaml:"prefix" env:"NATS_PREFIX" env-default:"calc"`
+		Protobuf bool   `yaml:"protobuf" env:"NATS_PROTOBUF" env-default:"false"`
+		URL      string `yaml:"url" env:"NATS_URL" env-default:"nats://localhost:4222"`
+		Stream   string `yaml:"stream" env:"NATS_STREAM" env-default:"CONTROL_PLANE"`
+		Prefix   string `yaml:"prefix" env:"NATS_PREFIX" env-default:"calc"`
 	} `yaml:"nats"`
 	S3 struct {
 		Endpoint        string `yaml:"endpoint" env:"S3_ENDPOINT" env-default:"localhost:9000"`

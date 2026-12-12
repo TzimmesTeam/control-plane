@@ -258,8 +258,8 @@ type fakePublisher struct {
 	onPublish func(*models.Task)
 }
 
-func (f *fakePublisher) PublishTask(ctx context.Context, subject, id string, value any) error {
-	task := value.(models.Task)
+func (f *fakePublisher) PublishTask(ctx context.Context, subject string, value *models.Task) error {
+	task := *value
 	f.subject = subject
 	f.tasks = append(f.tasks, clone(task))
 	if f.onPublish != nil {

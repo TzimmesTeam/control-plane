@@ -49,12 +49,12 @@ func New(ctx context.Context, url, stream, prefix string, log *slog.Logger) (*Br
 	}
 	return &Broker{nc: nc, js: js, stream: stream, prefix: prefix, log: log}, nil
 }
-func (b *Broker) PublishTask(ctx context.Context, subject, id string, value any) error {
-	data, err := json.Marshal(value)
+func (b *Broker) PublishTask(ctx context.Context, subject string, value *models.Task) error {
+	data, err := marshalTask(subject, b.prefix, value)
 	if err != nil {
 		return err
 	}
-	_, err = b.js.Publish(ctx, subject, data, jetstream.WithMsgID(id))
+	_, err = b.js.Publish(ctx, subject, data, jetstream.WithMsgID(value.ID))
 	return err
 }
 func (b *Broker) Ping(ctx context.Context) error {
@@ -74,6 +74,7 @@ func (b *Broker) Start(ctx, consumerCtx context.Context, handler EventHandler) e
 	}{
 		{durable: "control-plane-cashflow", suffix: ".cashflow.events"},
 		{durable: "control-plane-cashflow-v2", suffix: ".cashflow.v2.events", version: models.ContractV2},
+		{durable: "control-plane-cashflow-v3", suffix: ".cashflow.v3.events", version: wireV3},
 	}
 	ackWait := time.Minute
 	if os.Getenv("CP_TEST_DROP_ACK") == "true" {
@@ -133,6 +134,13 @@ func (b *Broker) route(ctx context.Context, handler EventHandler, version int, d
 			err = fmt.Errorf("event handler panic: %v", value)
 		}
 	}()
+	if version == wireV3 {
+		event, decodeErr := decodeEvent(data)
+		if decodeErr != nil {
+			return decodeErr
+		}
+		return handler.HandleResult(ctx, event)
+	}
 	var result events.Result
 	if err := json.Unmarshal(data, &result); err != nil {
 		return fmt.Errorf("%w: malformed event JSON", models.ErrInvalid)

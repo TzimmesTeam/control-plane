@@ -168,7 +168,7 @@ SQL хранится в `infrastructure/migrations/control-plane`. Для тес
 
 ## Уведомления о готовности снимка по gRPC
 
-Источник контракта — [snapshot.proto](api/zimmes/snapshots/v1/snapshot.proto).
+Локальная копия контракта — [snapshot.proto](contracts/zimmes/snapshots/v1/snapshot.proto).
 Метод `zimmes.snapshots.v1.SnapshotService/NotifyPrepared` возвращает
 `run_id` после сохранения уведомления. Повтор с тем же снимком и метаданными
 идемпотентен. Невалидный запрос возвращает `InvalidArgument`, конфликт
@@ -179,18 +179,14 @@ SQL хранится в `infrastructure/migrations/control-plane`. Для тес
 задаёт адрес привязки. Соединение без TLS и аутентификации предназначено
 только для доверенной сети. Обновляйте сервер до переключения клиента.
 
-Для генерации положите репозитории control-plane и data-prep рядом.
-Установите protoc 29.3 и добавьте каталог Go-бинарников в PATH.
+Схемы и генератор хранятся в `infrastructure/contracts`. После изменения
+схемы выполните `make contracts` в Infrastructure. Для автономной сборки
+этот репозиторий содержит нужные схемы и сгенерированный Go-код.
 
-```sh
-go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
-go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
-./api/generate.sh
-git diff --exit-code -- internal/snapshotv1
-git -C ../data-prep diff --exit-code -- internal/snapshotv1
-```
+## Cashflow через JetStream
 
-Сгенерированные файлы хранятся в обоих репозиториях для независимой
-сборки. При изменении схемы обновите оба комплекта. Для новых полей
-используйте новые номера, удалённые номера и имена помещайте в `reserved`.
-Для несовместимых изменений создайте отдельный пакет v2.
+`NATS_PROTOBUF=true` включает [Protobuf v3](contracts/zimmes/cashflow/v3/cashflow.proto)
+для задач с диапазонами групп строк (`RUN_CONTRACT_V2=true`). Для ручного
+запуска по умолчанию сохраняется JSON v2. В основном Compose включён v3.
+В обоих случаях Control Plane принимает события от старых и новых воркеров.
+Версия плана в БД остаётся 2. Завершение требует подтверждения в PostgreSQL.
