@@ -22,12 +22,12 @@ func (s *Service) claimPreparation(ctx context.Context, id string) (*models.Run,
 		if current.PortfolioID == "" || current.State != models.Waiting && (current.State != models.Preparing || !time.Now().After(current.PlanningUntil)) {
 			return nil
 		}
-		if current.ContractVersion == models.ContractV2 && (current.ReportDate == "" || slices.Contains(current.DefaultedFields, "report_dttm")) {
+		if current.ReportDate == "" || slices.Contains(current.DefaultedFields, "report_dttm") {
 			if !current.Ready {
 				return nil
 			}
 			current.State = models.Failed
-			current.Error = "explicit report_dttm required for v2"
+			current.Error = "explicit report_dttm required"
 			return s.repo.SaveRun(ctx, current)
 		}
 		if current.PlanningAttempts >= s.cfg.MaxAttempts {
@@ -66,9 +66,8 @@ func (s *Service) prepare(ctx context.Context, id string) error {
 		batches, source, err = s.store.Plan(planCtx, run, s.cfg.BatchSize, s.cfg.MaxBatches)
 		run.SourceVersion = source.VersionID
 		run.SourceETag = source.ETag
-		if run.ContractVersion == models.ContractV2 {
-			run.SourceSize = source.Size
-		}
+
+		run.SourceSize = source.Size
 	}
 	if err == nil && len(batches) > 0 {
 		err = s.prepareCurves(planCtx, run)
@@ -87,11 +86,7 @@ func (s *Service) prepare(ctx context.Context, id string) error {
 }
 
 func (s *Service) prepareCurves(ctx context.Context, run *models.Run) error {
-	snapshotDate := run.ReportDate
-	if snapshotDate == defaultReportDate && slices.Contains(run.DefaultedFields, "report_dttm") {
-		snapshotDate = ""
-	}
-	data, err := s.curves.Fetch(ctx, snapshotDate)
+	data, err := s.curves.Fetch(ctx, run.ReportDate)
 	if err != nil {
 		return fmt.Errorf("download curves: %w", err)
 	}
@@ -100,10 +95,9 @@ func (s *Service) prepareCurves(ctx context.Context, run *models.Run) error {
 		return fmt.Errorf("store curves: %w", err)
 	}
 	run.CurvesURI = uri
-	if run.ContractVersion == models.ContractV2 {
-		run.CurvesVersion = revision.VersionID
-		run.CurvesETag = revision.ETag
-	}
+
+	run.CurvesVersion = revision.VersionID
+	run.CurvesETag = revision.ETag
 	return nil
 }
 
@@ -158,7 +152,6 @@ func (s *Service) savePreparedBatches(ctx context.Context, run *models.Run, batc
 		current.PlanningUntil = time.Time{}
 		for i := range batches {
 			batch := &batches[i]
-			batch.ContractVersion = current.ContractVersion
 			current.TotalDeals += batch.DealCount
 			task := newTask(current, batch, 1)
 			batch.Stage = models.Cashflow
@@ -184,16 +177,14 @@ func newTask(run *models.Run, batch *models.Batch, attempt int) models.Task {
 		ID: id, RunID: run.ID, BatchID: batch.ID, Stage: models.Cashflow, Attempt: attempt,
 		SnapshotID: run.SnapshotID, PortfolioID: run.PortfolioID, ReportDate: run.ReportDate,
 		SourceURI: run.PreparedURI, SourceVersion: run.SourceVersion, SourceETag: run.SourceETag,
-		IDsURI: batch.IDsURI, CurvesURI: run.CurvesURI, EngineVersion: run.EngineVersion,
+		CurvesURI: run.CurvesURI, EngineVersion: run.EngineVersion,
 	}
-	if batch.ContractVersion == models.ContractV2 {
-		task.ContractVersion = batch.ContractVersion
-		task.SourceSize = run.SourceSize
-		task.CurvesVersion = run.CurvesVersion
-		task.CurvesETag = run.CurvesETag
-		task.FirstRowGroup = batch.FirstRowGroup
-		task.RowGroupCount = batch.RowGroupCount
-		task.DealCount = batch.DealCount
-	}
+
+	task.SourceSize = run.SourceSize
+	task.CurvesVersion = run.CurvesVersion
+	task.CurvesETag = run.CurvesETag
+	task.FirstRowGroup = batch.FirstRowGroup
+	task.RowGroupCount = batch.RowGroupCount
+	task.DealCount = batch.DealCount
 	return task
 }

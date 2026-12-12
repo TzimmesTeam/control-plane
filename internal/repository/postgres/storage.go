@@ -114,9 +114,9 @@ func listJSON[T any](ctx context.Context, q querier, query string, args ...any) 
 	}
 	return result, rows.Err()
 }
-func (r *Repository) EnsureRun(ctx context.Context, id, snapshot string, contractVersion int) error {
+func (r *Repository) EnsureRun(ctx context.Context, id, snapshot string) error {
 	now := time.Now().UTC()
-	run := models.Run{ID: id, SnapshotID: snapshot, State: models.Waiting, ContractVersion: contractVersion, CreatedAt: now, UpdatedAt: now}
+	run := models.Run{ID: id, SnapshotID: snapshot, State: models.Waiting, CreatedAt: now, UpdatedAt: now}
 	body, err := json.Marshal(run)
 	if err != nil {
 		return err
@@ -160,7 +160,7 @@ func (r *Repository) SaveRun(ctx context.Context, run *models.Run) error {
 func (r *Repository) ActiveRuns(ctx context.Context, limit int) ([]models.Run, error) {
 	return listJSON[models.Run](ctx, r.q(ctx), `SELECT body FROM cp_runs
  WHERE (body->>'state'='waiting' AND coalesce(body->>'portfolio_id','')<>''
- AND (body->>'contract_version' IS DISTINCT FROM '2' OR body->>'prepared'='true'
+ AND (body->>'prepared'='true'
  OR (coalesce(body->>'report_dttm','')<>'' AND NOT coalesce(body->'defaulted_fields' ? 'report_dttm',false))))
  OR (body->>'state'='preparing' AND (body->>'planning_until')::timestamptz < now())
  ORDER BY updated_at,id LIMIT $1`, limit)

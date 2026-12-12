@@ -17,7 +17,7 @@ import (
 	"github.com/TzimmesTeam/control-plane/internal/domain/models"
 )
 
-func TestV2PlanReadsOnlyPinnedParquetMetadata(t *testing.T) {
+func TestPlanReadsOnlyPinnedParquetMetadata(t *testing.T) {
 	data := parquetData(t, []idRow{{ID: 1}, {ID: 2}, {ID: 3}, {ID: 4}, {ID: 5}})
 	footerSize := int(binary.LittleEndian.Uint32(data[len(data)-8:]))
 	expectedRanges := []string{
@@ -121,7 +121,7 @@ func checkPinnedPlan(t *testing.T, data []byte, expectedRanges []string, name st
 	}
 	store := &Client{mc: client}
 	run := &models.Run{
-		ID: "run", ContractVersion: models.ContractV2, PreparedURI: "s3://curated/deals.parquet",
+		ID: "run", PreparedURI: "s3://curated/deals.parquet",
 		SourceVersion: version, SourceETag: etag,
 	}
 	batches, revision, err := store.Plan(t.Context(), run, 4, 10)

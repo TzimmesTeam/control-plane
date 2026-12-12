@@ -11,7 +11,7 @@ import (
 
 type Repository interface {
 	WithinTx(context.Context, func(context.Context) error) error
-	EnsureRun(context.Context, string, string, int) error
+	EnsureRun(context.Context, string, string) error
 	GetRun(context.Context, string) (*models.Run, error)
 	LockRun(context.Context, string) (*models.Run, error)
 	SaveRun(context.Context, *models.Run) error
@@ -39,7 +39,7 @@ type CurveSource interface {
 	Fetch(ctx context.Context, snapshotDate string) ([]byte, error)
 }
 type Publisher interface {
-	PublishTask(context.Context, string, *models.Task) error
+	PublishTask(context.Context, *models.Task) error
 }
 type Settings struct {
 	BatchSize          int
@@ -49,11 +49,7 @@ type Settings struct {
 	QueueTTL           time.Duration
 	LeaseTTL           time.Duration
 	PublishTimeout     time.Duration
-	TaskSubject        string
-	TaskSubjectV2      string
-	ContractV2         bool
 	DefaultPortfolioID string
-	DefaultReportDate  string
 }
 type Service struct {
 	repo   Repository
@@ -79,17 +75,12 @@ func NewService(log *slog.Logger, repo Repository, store ObjectStore, curves Cur
 	return &Service{repo: repo, store: store, curves: curves, pub: pub, cfg: settings, log: log}, nil
 }
 
-const defaultReportDate = "1970-01-01"
-
 func (cfg *Settings) setDefaults() {
 	if cfg.QueueTTL == 0 {
 		cfg.QueueTTL = 30 * time.Minute
 	}
 	if cfg.DefaultPortfolioID == "" {
 		cfg.DefaultPortfolioID = "{snapshot_id}"
-	}
-	if cfg.DefaultReportDate == "" {
-		cfg.DefaultReportDate = defaultReportDate
 	}
 }
 
@@ -160,18 +151,10 @@ func (s *Service) dispatch(ctx context.Context) {
 		}
 		task := tasks[0]
 		publishCtx, cancel := context.WithTimeout(ctx, s.cfg.PublishTimeout)
-		subject := s.cfg.TaskSubject
-		if task.ContractVersion == models.ContractV2 {
-			subject = s.cfg.TaskSubjectV2
-		}
-		err = s.pub.PublishTask(publishCtx, subject, &task)
+		err = s.pub.PublishTask(publishCtx, &task)
 		cancel()
 		if err == nil {
-			queueTTL := s.cfg.LeaseTTL
-			if task.ContractVersion == models.ContractV2 {
-				queueTTL = s.cfg.QueueTTL
-			}
-			err = s.repo.MarkSent(ctx, task.ID, queueTTL)
+			err = s.repo.MarkSent(ctx, task.ID, s.cfg.QueueTTL)
 		} else {
 			if releaseErr := s.repo.ReleaseTask(ctx, task.ID); releaseErr != nil {
 				s.log.Error("release task", "task_id", task.ID, "error", releaseErr)
@@ -185,11 +168,8 @@ func (s *Service) dispatch(ctx context.Context) {
 }
 
 func (cfg *Settings) validate() error {
-	if cfg == nil || cfg.BatchSize < 1 || cfg.MaxBatches < 1 || cfg.MaxAttempts < 1 || cfg.ScanInterval <= 0 || cfg.QueueTTL < 0 || cfg.LeaseTTL > (1<<62-1) || cfg.LeaseTTL <= 0 || cfg.PublishTimeout <= 0 || cfg.TaskSubject == "" {
+	if cfg == nil || cfg.BatchSize < 1 || cfg.MaxBatches < 1 || cfg.MaxAttempts < 1 || cfg.ScanInterval <= 0 || cfg.QueueTTL < 0 || cfg.LeaseTTL > (1<<62-1) || cfg.LeaseTTL <= 0 || cfg.PublishTimeout <= 0 {
 		return fmt.Errorf("service: invalid settings")
-	}
-	if cfg.ContractV2 && cfg.TaskSubjectV2 == "" {
-		return fmt.Errorf("service: missing v2 task subject")
 	}
 	return nil
 }

@@ -36,7 +36,6 @@ services:
     command:
       - >-
         mc alias set shared http://host.docker.internal:9000 minioadmin minioadmin;
-        mc mb --ignore-existing shared/artifacts
     restart: "no"
 
   control-plane:
@@ -49,8 +48,8 @@ services:
       S3_SECRET_KEY: minioadmin
       CURVES_BASE_URL: "${CURVES_BASE_URL:-http://host.docker.internal:8090}"
       CURVES_PATH: "${CURVES_PATH:-/api/v1/curves}"
-      RUN_CONTRACT_V2: "${RUN_CONTRACT_V2:-false}"
       HTTP_PORT: "8080"
+      GRPC_ADDRESS: "0.0.0.0:9090"
     depends_on:
       cp-postgres:
         condition: service_healthy
@@ -60,6 +59,7 @@ services:
         condition: service_completed_successfully
     ports:
       - "8081:8080"
+      - "127.0.0.1:9090:9090"
     restart: unless-stopped
 
 volumes:

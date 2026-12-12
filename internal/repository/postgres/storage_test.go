@@ -115,7 +115,7 @@ func TestPostgresSingleWorkerMigration(t *testing.T) {
 		{SnapshotID: "completed", State: models.Succeeded, ResultsReady: true},
 	} {
 		before.ID = uuid.NewString()
-		if err := repo.EnsureRun(ctx, before.ID, before.SnapshotID, 0); err != nil {
+		if err := repo.EnsureRun(ctx, before.ID, before.SnapshotID); err != nil {
 			t.Fatal(err)
 		}
 		if err := repo.SaveRun(ctx, before); err != nil {
@@ -167,10 +167,10 @@ func TestPostgresStateAndOutbox(t *testing.T) {
 	ctx := context.Background()
 	runID := uuid.NewString()
 	taskID := uuid.NewString()
-	if err := r.EnsureRun(ctx, runID, "snapshot", 0); err != nil {
+	if err := r.EnsureRun(ctx, runID, "snapshot"); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.EnsureRun(ctx, runID, "snapshot", 0); err != nil {
+	if err := r.EnsureRun(ctx, runID, "snapshot"); err != nil {
 		t.Fatal(err)
 	}
 	testOutboxRollback(t, ctx, r, runID, taskID)
@@ -182,7 +182,7 @@ func TestProgressCannotRenewLostSibling(t *testing.T) {
 	r := integrationRepo(t)
 	ctx := t.Context()
 	runID, active, lost := uuid.NewString(), uuid.NewString(), uuid.NewString()
-	if err := r.EnsureRun(ctx, runID, runID, models.ContractV2); err != nil {
+	if err := r.EnsureRun(ctx, runID, runID); err != nil {
 		t.Fatal(err)
 	}
 	run, getErr := r.GetRun(ctx, runID)
@@ -215,7 +215,7 @@ func TestPostgresRunLookupAndMissingUpdate(t *testing.T) {
 	r := integrationRepo(t)
 	ctx := t.Context()
 	id := uuid.NewString()
-	if err := r.EnsureRun(ctx, id, "snapshot", 0); err != nil {
+	if err := r.EnsureRun(ctx, id, "snapshot"); err != nil {
 		t.Fatal(err)
 	}
 	alias := "urn:uuid:" + id
@@ -239,7 +239,7 @@ func TestPostgresListsRequestedRunBeforePreparedNotification(t *testing.T) {
 	repo := integrationRepo(t)
 	ctx := t.Context()
 	id := uuid.NewString()
-	if err := repo.EnsureRun(ctx, id, "snapshot", 0); err != nil {
+	if err := repo.EnsureRun(ctx, id, "snapshot"); err != nil {
 		t.Fatal(err)
 	}
 	run, err := repo.GetRun(ctx, id)
@@ -247,6 +247,13 @@ func TestPostgresListsRequestedRunBeforePreparedNotification(t *testing.T) {
 		t.Fatal(err)
 	}
 	run.PortfolioID = run.SnapshotID
+	if saveErr := repo.SaveRun(ctx, run); saveErr != nil {
+		t.Fatal(saveErr)
+	}
+	if pending, pendingErr := repo.ActiveRuns(ctx, 10); pendingErr != nil || len(pending) != 0 {
+		t.Fatal("undated registration must wait", pending, pendingErr)
+	}
+	run.ReportDate = "2026-11-16"
 	if saveErr := repo.SaveRun(ctx, run); saveErr != nil {
 		t.Fatal(saveErr)
 	}
@@ -261,9 +268,9 @@ func TestPostgresAcceptedAttemptRollsBackWithBatch(t *testing.T) {
 	ctx := t.Context()
 	batch := &models.Batch{
 		RunID: uuid.NewString(), ID: uuid.NewString(), TaskID: uuid.NewString(), Seq: 1,
-		ContractVersion: models.ContractV2, DealCount: 2, Stage: models.Cashflow,
+		DealCount: 2, Stage: models.Cashflow,
 	}
-	if err := r.EnsureRun(ctx, batch.RunID, "acceptance", models.ContractV2); err != nil {
+	if err := r.EnsureRun(ctx, batch.RunID, "acceptance"); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.SaveBatch(ctx, batch); err != nil {

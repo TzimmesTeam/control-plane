@@ -1,7 +1,6 @@
 package nats
 
 import (
-	"encoding/json"
 	"fmt"
 
 	"google.golang.org/protobuf/proto"
@@ -11,21 +10,8 @@ import (
 	"github.com/TzimmesTeam/control-plane/internal/domain/models"
 )
 
-// Wire v3 transports the same pinned row-group plan stored as ContractV2.
-const wireV3 = 3
-
-func RowGroupSubject(prefix string, protobuf bool) string {
-	if protobuf {
-		return prefix + ".cashflow.v3.tasks"
-	}
-	return prefix + ".cashflow.v2.tasks"
-}
-
-func marshalTask(subject, prefix string, t *models.Task) ([]byte, error) {
-	if subject != RowGroupSubject(prefix, true) {
-		return json.Marshal(t)
-	}
-	if t.ContractVersion != models.ContractV2 || t.Stage != models.Cashflow || t.FirstRowGroup == nil {
+func marshalTask(t *models.Task) ([]byte, error) {
+	if t.Stage != models.Cashflow || t.FirstRowGroup == nil {
 		return nil, fmt.Errorf("%w: expected a cashflow row-group task", models.ErrInvalid)
 	}
 	return proto.Marshal(&pb.Task{
@@ -43,7 +29,7 @@ func decodeEvent(data []byte) (*events.Result, error) {
 	if err := proto.Unmarshal(data, &event); err != nil {
 		return nil, fmt.Errorf("%w: malformed protobuf event", models.ErrInvalid)
 	}
-	result := &events.Result{TaskID: event.GetTaskId(), ContractVersion: models.ContractV2}
+	result := &events.Result{TaskID: event.GetTaskId()}
 	switch payload := event.GetPayload().(type) {
 	case *pb.WorkerEvent_Progress:
 		result.Status = "progress"

@@ -25,15 +25,9 @@ func (s *Service) HandleResult(ctx context.Context, event *events.Result) error 
 	if event.Status != "success" && event.Status != "error" {
 		return fmt.Errorf("%w: status must be success or error", models.ErrInvalid)
 	}
-	if event.ContractVersion != 0 && event.ContractVersion != models.ContractV2 {
-		return fmt.Errorf("%w: unsupported result contract_version", models.ErrInvalid)
-	}
-	if event.ContractVersion == models.ContractV2 && event.Status == "error" &&
+	if event.Status == "error" &&
 		(strings.TrimSpace(event.ErrorCode) == "" || strings.TrimSpace(event.Error) == "") {
-		return fmt.Errorf("%w: v2 error requires error_code and error", models.ErrInvalid)
-	}
-	if event.Status == "success" && len(event.OutputLinks) != 0 {
-		return fmt.Errorf("%w: success must confirm a database write without output_links", models.ErrInvalid)
+		return fmt.Errorf("%w: error requires error_code and error", models.ErrInvalid)
 	}
 	return s.transition(ctx, event, false)
 }
@@ -63,9 +57,6 @@ func (s *Service) transition(ctx context.Context, event *events.Result, expired 
 		if expired && (delivery.State != "sent" || !delivery.Expired) {
 			return nil
 		}
-		if !expired && event.ContractVersion != delivery.Task.ContractVersion {
-			return fmt.Errorf("%w: result contract_version differs from task", models.ErrInvalid)
-		}
 		if event.Status == "progress" {
 			return s.recordProgress(ctx, event, &delivery.Task)
 		}
@@ -84,7 +75,7 @@ func (s *Service) finishCurrentTask(ctx context.Context, run *models.Run, task *
 	if batch.TaskID != task.ID || batch.Stage != task.Stage {
 		return nil
 	}
-	if (task.ContractVersion == models.ContractV2 || event.DatabaseResult) && event.Status == "success" {
+	if event.Status == "success" {
 		if err := s.repo.AcceptAttempt(ctx, batch); err != nil {
 			return err
 		}
@@ -141,7 +132,7 @@ func (s *Service) retry(ctx context.Context, run *models.Run, batch *models.Batc
 }
 
 func validateProgress(event *events.Result) error {
-	if event.ContractVersion != models.ContractV2 || event.Processed == nil || *event.Processed < 0 {
+	if event.Processed == nil || *event.Processed < 0 {
 		return fmt.Errorf("%w: invalid task progress", models.ErrInvalid)
 	}
 	return nil

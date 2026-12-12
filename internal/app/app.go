@@ -36,8 +36,8 @@ type App struct {
 }
 
 func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error) {
-	if cfg.S3.CuratedBucket == "" || cfg.S3.ArtifactsBucket == "" {
-		return nil, fmt.Errorf("curated and artifacts buckets are required")
+	if cfg.S3.CuratedBucket == "" {
+		return nil, fmt.Errorf("curated bucket is required")
 	}
 	curveClient, err := curves.New(cfg.Curves.BaseURL, cfg.Curves.Path)
 	if err != nil {
@@ -57,15 +57,14 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 		return nil, schemaErr
 	}
 	store, err := s3.New(&s3.Config{
-		Endpoint:        cfg.S3.Endpoint,
-		Region:          cfg.S3.Region,
-		AccessKey:       cfg.S3.AccessKey,
-		SecretKey:       cfg.S3.SecretKey,
-		UseSSL:          cfg.S3.UseSSL,
-		CuratedBucket:   cfg.S3.CuratedBucket,
-		ArtifactsBucket: cfg.S3.ArtifactsBucket,
-		PreparedPrefix:  cfg.S3.PreparedPrefix,
-		PreparedKey:     cfg.S3.PreparedKey,
+		Endpoint:       cfg.S3.Endpoint,
+		Region:         cfg.S3.Region,
+		AccessKey:      cfg.S3.AccessKey,
+		SecretKey:      cfg.S3.SecretKey,
+		UseSSL:         cfg.S3.UseSSL,
+		CuratedBucket:  cfg.S3.CuratedBucket,
+		PreparedPrefix: cfg.S3.PreparedPrefix,
+		PreparedKey:    cfg.S3.PreparedKey,
 	})
 	if err != nil {
 		return nil, err
@@ -86,11 +85,7 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 		LeaseTTL:    cfg.Run.LeaseTTL, QueueTTL: cfg.Run.QueueTTL,
 		ScanInterval:       cfg.Run.ScanInterval,
 		PublishTimeout:     cfg.Run.PublishTimeout,
-		TaskSubject:        cfg.NATS.Prefix + ".cashflow.tasks",
-		TaskSubjectV2:      broker.RowGroupSubject(cfg.NATS.Prefix, cfg.NATS.Protobuf),
-		ContractV2:         cfg.Run.ContractV2,
 		DefaultPortfolioID: cfg.Run.DefaultPortfolioID,
-		DefaultReportDate:  cfg.Run.DefaultReportDate,
 	})
 	if err != nil {
 		return nil, err

@@ -1,9 +1,8 @@
 package nats
 
 import (
-	"encoding/json"
 	"errors"
-	"os"
+
 	"testing"
 
 	"google.golang.org/protobuf/proto"
@@ -13,18 +12,12 @@ import (
 )
 
 func TestWireTask(t *testing.T) {
-	raw, err := os.ReadFile("../../../testdata/task_v2.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var task models.Task
-	if decodeErr := json.Unmarshal(raw, &task); decodeErr != nil {
-		t.Fatal(decodeErr)
-	}
+	first := 0
+	task := models.Task{ID: "task", Stage: models.Cashflow, FirstRowGroup: &first, RowGroupCount: 2, DealCount: 4}
 	task.SourceVersion = "source"
 	task.CurvesVersion = "curves"
 	task.EngineVersion = "v2.1"
-	data, err := marshalTask(RowGroupSubject("x", true), "x", &task)
+	data, err := marshalTask(&task)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,9 +29,9 @@ func TestWireTask(t *testing.T) {
 		got.GetSource().GetVersionId() != task.SourceVersion || got.GetCurves().GetVersionId() != task.CurvesVersion || got.GetEngineVersion() != task.EngineVersion {
 		t.Fatalf("invalid task %v", &got)
 	}
-	legacy, err := marshalTask(RowGroupSubject("x", false), "x", &task)
-	if err != nil || !json.Valid(legacy) {
-		t.Fatalf("expected JSON v2: %v", err)
+	task.FirstRowGroup = nil
+	if _, err := marshalTask(&task); !errors.Is(err, models.ErrInvalid) {
+		t.Fatal("missing first group accepted")
 	}
 }
 
@@ -50,7 +43,7 @@ func TestWireEvents(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return b.route(t.Context(), f, wireV3, data)
+		return b.route(t.Context(), f, data)
 	}
 	e := &pb.WorkerEvent{TaskId: "task"}
 	if !errors.Is(route(e), models.ErrInvalid) {
@@ -66,7 +59,7 @@ func TestWireEvents(t *testing.T) {
 		t.Fatal("lost zero progress", err)
 	}
 	e.Payload = &pb.WorkerEvent_Success{Success: &pb.TaskSucceeded{}}
-	if err := route(e); err != nil || f.result.Status != "success" || f.result.ContractVersion != models.ContractV2 {
+	if err := route(e); err != nil || f.result.Status != "success" {
 		t.Fatal("invalid success", err)
 	}
 	e.Payload = &pb.WorkerEvent_Failure{Failure: &pb.TaskFailed{Code: pb.ErrorCode_ERROR_CODE_INVALID_INPUT, Message: "changed"}}

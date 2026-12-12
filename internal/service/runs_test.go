@@ -11,7 +11,7 @@ import (
 
 func TestPreparedMetadataOverridesDefaults(t *testing.T) {
 	s, _, _, pub := fixture(t, 1)
-	in := CreateRunInput{SnapshotID: "ab12", PortfolioID: "real-portfolio", ReportDate: "2026-11-17", CurvesURI: "s3://curated/real-curves.parquet"}
+	in := CreateRunInput{SnapshotID: "ab12", PortfolioID: "real-portfolio", ReportDate: "2026-11-17"}
 	run, err := s.Prepared(context.Background(), &in)
 	if err != nil {
 		t.Fatal(err)
@@ -31,7 +31,6 @@ func TestPreparedMetadataOverridesDefaults(t *testing.T) {
 func TestPartialMetadataAndConfiguredDefaults(t *testing.T) {
 	s, _, _, _ := fixture(t, 1)
 	s.cfg.DefaultPortfolioID = "portfolio-{snapshot_id}"
-	s.cfg.DefaultReportDate = "2026-10-31"
 	run, err := s.Prepared(context.Background(), &CreateRunInput{SnapshotID: "ab12", ReportDate: "2026-11-17"})
 	if err != nil {
 		t.Fatal(err)
@@ -39,8 +38,7 @@ func TestPartialMetadataAndConfiguredDefaults(t *testing.T) {
 	if run.PortfolioID != "portfolio-ab12" || run.ReportDate != "2026-11-17" || len(run.DefaultedFields) != 1 || slices.Contains(run.DefaultedFields, "report_dttm") {
 		t.Fatal("incorrect fallback", run)
 	}
-	s.cfg.DefaultReportDate = "2027-01-01"
-	duplicate, err := s.Prepared(context.Background(), &CreateRunInput{SnapshotID: "ab12"})
+	duplicate, err := s.Prepared(context.Background(), &CreateRunInput{SnapshotID: "ab12", ReportDate: "2026-11-17"})
 	if err != nil || duplicate.ReportDate != run.ReportDate {
 		t.Fatal("duplicate recalculated saved metadata", duplicate, err)
 	}
@@ -49,7 +47,7 @@ func TestPartialMetadataAndConfiguredDefaults(t *testing.T) {
 func TestCallbackCanReplaceDefaultsBeforePlanning(t *testing.T) {
 	s, _, _, _ := fixture(t, 1)
 	run, err := s.CreateRun(context.Background(), &CreateRunInput{SnapshotID: "ab12"})
-	if err != nil || run.Ready || len(run.DefaultedFields) != 2 {
+	if err != nil || run.Ready || len(run.DefaultedFields) != 1 {
 		t.Fatal("optional registration failed", run, err)
 	}
 	in := CreateRunInput{SnapshotID: "ab12", PortfolioID: "p-real", ReportDate: "2026-11-17"}
@@ -61,7 +59,7 @@ func TestCallbackCanReplaceDefaultsBeforePlanning(t *testing.T) {
 
 func TestStartedRunMetadataIsImmutable(t *testing.T) {
 	s, r, _, _ := fixture(t, 1)
-	run, err := s.Prepared(context.Background(), &CreateRunInput{SnapshotID: "ab12"})
+	run, err := s.Prepared(context.Background(), &CreateRunInput{SnapshotID: "ab12", ReportDate: "2026-11-16"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,14 +68,13 @@ func TestStartedRunMetadataIsImmutable(t *testing.T) {
 	if !errors.Is(err, models.ErrConflict) || r.data.Runs[run.ID].ReportDate != run.ReportDate {
 		t.Fatal("running parameters changed", err)
 	}
-	if _, err := s.Prepared(context.Background(), &CreateRunInput{SnapshotID: "ab12"}); err != nil {
+	if _, err := s.Prepared(context.Background(), &CreateRunInput{SnapshotID: "ab12", ReportDate: "2026-11-16"}); err != nil {
 		t.Fatal("duplicate callback rejected", err)
 	}
 }
 
 func TestPreparedRevisionFencesAPlanAndConflictsAfterPinning(t *testing.T) {
 	s, _, _, publisher := fixture(t, 1)
-	s.cfg.ContractV2 = true
 	run := register(t, s)
 	claimed, err := s.claimPreparation(t.Context(), run.ID)
 	if err != nil || claimed == nil {
@@ -119,7 +116,7 @@ func TestPreparedNotificationStillRequiresPublishedInput(t *testing.T) {
 	s, repo, store, _ := fixture(t, 1)
 	s.cfg.MaxAttempts = 1
 	store.resolveErr = models.ErrPreparedNotFound
-	run, err := s.Prepared(t.Context(), &CreateRunInput{SnapshotID: "ab12"})
+	run, err := s.Prepared(t.Context(), &CreateRunInput{SnapshotID: "ab12", ReportDate: "2026-11-16"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +129,7 @@ func TestPreparedNotificationStillRequiresPublishedInput(t *testing.T) {
 func TestInvalidOptionalMetadataRejectedWithoutCreatingRun(t *testing.T) {
 	for _, in := range []CreateRunInput{
 		{SnapshotID: "ab12", ReportDate: "bad-date"},
-		{SnapshotID: "ab12", CurvesURI: "https://wrong.example/curves"},
+		{SnapshotID: "ab12", PreparedURI: "https://wrong.example/curves"},
 		{SnapshotID: "ab12", PortfolioID: " "},
 	} {
 		s, r, _, _ := fixture(t, 1)
@@ -145,18 +142,17 @@ func TestInvalidOptionalMetadataRejectedWithoutCreatingRun(t *testing.T) {
 	}
 }
 
-func TestSnapshotOnlyCallbackPreservesExplicitRegistration(t *testing.T) {
+func TestCallbackPreservesExplicitRegistration(t *testing.T) {
 	s, _, _, _ := fixture(t, 1)
 	registered := register(t, s)
-	run, err := s.Prepared(context.Background(), &CreateRunInput{SnapshotID: "ab12"})
+	run, err := s.Prepared(context.Background(), &CreateRunInput{SnapshotID: "ab12", ReportDate: "2026-11-16"})
 	if err != nil || run.PortfolioID != registered.PortfolioID || run.ReportDate != registered.ReportDate || len(run.DefaultedFields) != 0 {
 		t.Fatal("callback replaced registered parameters", run, err)
 	}
 }
 
-func TestV2DateMustBeExplicit(t *testing.T) {
+func TestDateMustBeExplicit(t *testing.T) {
 	s, _, _, pub := fixture(t, 1)
-	s.cfg.ContractV2 = true
 	in := CreateRunInput{SnapshotID: "undated"}
 	if _, err := s.CreateRun(t.Context(), &in); err != nil {
 		t.Fatal(err)
@@ -184,7 +180,6 @@ func TestV2DateMustBeExplicit(t *testing.T) {
 
 func TestEmptySnapshotIsTerminalWithoutInventingDate(t *testing.T) {
 	s, _, _, pub := fixture(t, 1)
-	s.cfg.ContractV2 = true
 	in := CreateRunInput{SnapshotID: "empty", PreparedURI: "s3://curated/empty.parquet", Empty: true}
 	for range 2 {
 		run, err := s.Prepared(t.Context(), &in)
@@ -201,7 +196,6 @@ func TestEmptySnapshotIsTerminalWithoutInventingDate(t *testing.T) {
 func checkPublication(t *testing.T, mode string) {
 	s, repo, store, publisher := fixture(t, 1)
 	s.cfg.MaxAttempts = 1
-	s.cfg.ContractV2 = true
 	input := CreateRunInput{SnapshotID: "ab12", ReportDate: "2026-11-16"}
 	uri := "s3://curated/prepared.parquet"
 	if mode == "known URI without callback" {

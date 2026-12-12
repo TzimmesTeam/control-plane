@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"slices"
 	"sync"
@@ -16,7 +15,7 @@ import (
 )
 
 func success(task *models.Task) *events.Result {
-	return &events.Result{ContractVersion: task.ContractVersion, TaskID: task.ID, Status: "success"}
+	return &events.Result{TaskID: task.ID, Status: "success"}
 }
 func apply(t *testing.T, s *Service, event *events.Result) {
 	t.Helper()
@@ -27,11 +26,11 @@ func apply(t *testing.T, s *Service, event *events.Result) {
 func TestPreparedCallbackAloneStartsRunAndIsIdempotent(t *testing.T) {
 	s, r, store, _ := fixture(t, 1)
 	ctx := context.Background()
-	first, err := s.Prepared(ctx, &CreateRunInput{SnapshotID: "ab12"})
+	first, err := s.Prepared(ctx, &CreateRunInput{SnapshotID: "ab12", ReportDate: "2026-11-16"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := s.Prepared(ctx, &CreateRunInput{SnapshotID: "ab12"})
+	second, err := s.Prepared(ctx, &CreateRunInput{SnapshotID: "ab12", ReportDate: "2026-11-16"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,20 +38,20 @@ func TestPreparedCallbackAloneStartsRunAndIsIdempotent(t *testing.T) {
 	if first.ID != second.ID || len(r.data.Runs) != 1 || store.plans != 1 {
 		t.Fatal("callback did not start run exactly once")
 	}
-	if first.PortfolioID != "ab12" || first.ReportDate != "1970-01-01" || first.CurvesURI != "" || len(first.DefaultedFields) != 2 || r.data.Runs[first.ID].State != models.Running {
+	if first.PortfolioID != "ab12" || first.ReportDate != "2026-11-16" || first.CurvesURI != "" || len(first.DefaultedFields) != 1 || r.data.Runs[first.ID].State != models.Running {
 		t.Fatal("defaults not persisted", first)
 	}
-	if _, err := s.Prepared(ctx, &CreateRunInput{SnapshotID: "ab12"}); err != nil {
+	if _, err := s.Prepared(ctx, &CreateRunInput{SnapshotID: "ab12", ReportDate: "2026-11-16"}); err != nil {
 		t.Fatal(err)
 	}
 	s.Tick(ctx)
-	if store.plans != 1 || !slices.Equal(s.curves.(*fakeCurveSource).dates, []string{""}) {
+	if store.plans != 1 || !slices.Equal(s.curves.(*fakeCurveSource).dates, []string{"2026-11-16"}) {
 		t.Fatal("duplicate callback replanned snapshot")
 	}
 }
-func TestSnapshotIDAloneStartsRun(t *testing.T) {
+func TestDatedRegistrationStartsRun(t *testing.T) {
 	s, repo, _, pub := fixture(t, 1)
-	run, err := s.CreateRun(t.Context(), &CreateRunInput{SnapshotID: "ab12"})
+	run, err := s.CreateRun(t.Context(), &CreateRunInput{SnapshotID: "ab12", ReportDate: "2026-11-16"})
 	if err != nil || run.Ready {
 		t.Fatal("expected a registered run with input preparation pending", run, err)
 	}
@@ -62,18 +61,19 @@ func TestSnapshotIDAloneStartsRun(t *testing.T) {
 	if current.State != models.Running || !current.Ready || current.CurvesURI != testCurvesURI {
 		t.Fatal("registration did not prepare input data and curves", current)
 	}
-	if len(pub.tasks) != 1 || pub.tasks[0].CurvesURI != testCurvesURI || !slices.Equal(s.curves.(*fakeCurveSource).dates, []string{""}) {
+	if len(pub.tasks) != 1 || pub.tasks[0].CurvesURI != testCurvesURI || !slices.Equal(s.curves.(*fakeCurveSource).dates, []string{"2026-11-16"}) {
 		t.Fatal("expected one task using the latest curves", pub.tasks)
 	}
 }
 func TestBatchPipelineFinishesAfterAllCashflowWrites(t *testing.T) {
 	s, r, store, pub := fixture(t, 2)
 	run := start(t, s)
-	if len(pub.tasks) != 2 || pub.subject != "calc.cashflow.tasks" || string(store.curves) != "curve parquet" {
+	if len(pub.tasks) != 2 || string(store.curves) != "curve parquet" {
 		t.Fatal("cashflow tasks sent without prepared curves", pub.tasks)
 	}
 	for i := range pub.tasks {
 		task := &pub.tasks[i]
+		r.completed[task.ID] = task.DealCount
 		if task.Stage != models.Cashflow || task.CurvesURI != testCurvesURI || task.SourceVersion != "version-1" || task.SourceETag != "etag-1" {
 			t.Fatal("incomplete task", task)
 		}
@@ -92,36 +92,22 @@ func TestBatchPipelineFinishesAfterAllCashflowWrites(t *testing.T) {
 	}
 }
 
-func TestLegacyDatabaseResultRequiresMarker(t *testing.T) {
+func TestDatabaseResultRequiresMarker(t *testing.T) {
 	s, repo, _, pub := fixture(t, 1)
 	run := start(t, s)
 	task := pub.tasks[0]
 	event := success(&task)
-	event.DatabaseResult = true
 	if err := s.HandleResult(t.Context(), event); err == nil {
-		t.Fatal("accepted a legacy database result without a marker")
+		t.Fatal("accepted a database result without a marker")
 	}
 	repo.completed[task.ID] = repo.data.Batches[task.BatchID].DealCount
 	apply(t, s, event)
 	apply(t, s, event)
 	if !repo.data.Runs[run.ID].ResultsReady || repo.data.Accepted[task.BatchID] != task.ID {
-		t.Fatal("legacy result missing from accepted views")
+		t.Fatal("result missing from accepted views")
 	}
 }
 
-func TestCashflowRejectsLegacyS3Success(t *testing.T) {
-	s, r, _, pub := fixture(t, 1)
-	run := start(t, s)
-	task := &pub.tasks[0]
-	event := success(task)
-	event.OutputLinks = []json.RawMessage{json.RawMessage(`{"uri":"s3://curated/legacy-cashflow.parquet"}`)}
-	if err := s.HandleResult(t.Context(), event); !errors.Is(err, models.ErrInvalid) {
-		t.Fatalf("old S3 result: %v", err)
-	}
-	if r.data.Runs[run.ID].ResultsReady || r.data.Batches[task.BatchID].Stage != models.Cashflow {
-		t.Fatal("legacy event advanced the batch")
-	}
-}
 func TestRetriesFenceLateResultsAndStopAtLimit(t *testing.T) {
 	s, r, _, pub := fixture(t, 1)
 	run := start(t, s)
@@ -131,7 +117,7 @@ func TestRetriesFenceLateResultsAndStopAtLimit(t *testing.T) {
 		if task.Attempt != attempt {
 			t.Fatal("incorrect attempt")
 		}
-		apply(t, s, &events.Result{TaskID: task.ID, Status: "error", Error: "boom"})
+		apply(t, s, &events.Result{TaskID: task.ID, Status: "error", ErrorCode: "transient", Error: "boom"})
 		apply(t, s, success(&first))
 		s.Tick(context.Background())
 		task = pub.tasks[len(pub.tasks)-1]
@@ -143,28 +129,23 @@ func TestRetriesFenceLateResultsAndStopAtLimit(t *testing.T) {
 		t.Fatal("retry did not get a new task ID and reuse curves")
 	}
 }
-func TestV2AcceptanceRequiresTheCurrentCommittedAttempt(t *testing.T) {
+func TestAcceptanceRequiresTheCurrentCommittedAttempt(t *testing.T) {
 	s, repo, store, publisher := fixture(t, 1)
-	s.cfg.ContractV2 = true
 	run := start(t, s)
 	first := publisher.tasks[0]
-	checkFirstTask(t, publisher.subject, &first)
-	if err := s.HandleResult(t.Context(), &events.Result{TaskID: first.ID, Status: "success"}); !errors.Is(err, models.ErrInvalid) {
-		t.Fatalf("legacy result for a v2 task: %v", err)
-	}
-	if err := s.HandleResult(t.Context(), &events.Result{ContractVersion: 2, TaskID: first.ID, Status: "error", Error: "worker failed"}); !errors.Is(err, models.ErrInvalid) {
+	checkFirstTask(t, &first)
+	if err := s.HandleResult(t.Context(), &events.Result{TaskID: first.ID, Status: "error", Error: "worker failed"}); !errors.Is(err, models.ErrInvalid) {
 		t.Fatalf("error without error_code was accepted: %v", err)
 	}
 	repo.data.Tasks[first.ID].LeaseUntil = time.Now().Add(-time.Minute)
 	settings := s.cfg
-	settings.ContractV2 = false
 	restarted, err := NewService(s.log, repo, store, s.curves, publisher, &settings)
 	if err != nil {
 		t.Fatal(err)
 	}
 	restarted.Tick(t.Context())
 	second := publisher.tasks[1]
-	checkSecondTask(t, publisher.subject, &first, &second)
+	checkSecondTask(t, &first, &second)
 	repo.completed[first.ID] = first.DealCount
 	apply(t, restarted, success(&first))
 	if err := restarted.HandleResult(t.Context(), success(&second)); err == nil || errors.Is(err, models.ErrInvalid) {
@@ -194,7 +175,7 @@ func TestStateAndOutboxRollbackTogether(t *testing.T) {
 	s, r, _, pub := fixture(t, 1)
 	start(t, s)
 	task := pub.tasks[0]
-	result := &events.Result{TaskID: task.ID, Status: "error"}
+	result := &events.Result{TaskID: task.ID, Status: "error", ErrorCode: "transient", Error: "temporary failure"}
 	r.failAdd = true
 	if err := s.HandleResult(t.Context(), result); err == nil {
 		t.Fatal("expected transaction failure")
@@ -212,7 +193,7 @@ func TestDuplicateConcurrentFailuresCreateOneRetry(t *testing.T) {
 	s, r, _, pub := fixture(t, 1)
 	start(t, s)
 	task := pub.tasks[0]
-	result := &events.Result{TaskID: task.ID, Status: "error"}
+	result := &events.Result{TaskID: task.ID, Status: "error", ErrorCode: "transient", Error: "temporary failure"}
 	var wg sync.WaitGroup
 	errs := make(chan error, 20)
 	for i := 0; i < 20; i++ {
@@ -233,6 +214,9 @@ func TestDuplicateConcurrentFailuresCreateOneRetry(t *testing.T) {
 func TestConcurrentLastCashflowResultsCompleteRun(t *testing.T) {
 	s, r, _, pub := fixture(t, 2)
 	run := start(t, s)
+	for _, task := range pub.tasks {
+		r.completed[task.ID] = task.DealCount
+	}
 	var wg sync.WaitGroup
 	errs := make(chan error, 2)
 	for i := range pub.tasks {
@@ -287,6 +271,7 @@ func TestAmbiguousPublishFailureStillAcceptsWorkerResult(t *testing.T) {
 	pub.err = errors.New("ack lost")
 	start(t, s)
 	task := pub.tasks[0]
+	r.completed[task.ID] = task.DealCount
 	apply(t, s, success(&task))
 	if r.data.Batches[task.BatchID].Stage != models.Done {
 		t.Fatal("valid result after publish timeout lost")
@@ -295,6 +280,7 @@ func TestAmbiguousPublishFailureStillAcceptsWorkerResult(t *testing.T) {
 func TestFastResultBeforePublishAckIsNotReverted(t *testing.T) {
 	s, r, _, pub := fixture(t, 1)
 	pub.onPublish = func(task *models.Task) {
+		r.completed[task.ID] = task.DealCount
 		apply(t, s, success(task))
 	}
 	start(t, s)
@@ -335,7 +321,7 @@ func TestInvalidResultCannotConsumeTask(t *testing.T) {
 	s, r, _, pub := fixture(t, 1)
 	start(t, s)
 	task := pub.tasks[0]
-	for _, result := range []events.Result{{TaskID: task.ID, Status: "weird"}, {TaskID: "bad", Status: "error"}} {
+	for _, result := range []events.Result{{TaskID: task.ID, Status: "weird"}, {TaskID: "bad", Status: "error", ErrorCode: "transient", Error: "temporary failure"}} {
 		if err := s.HandleResult(t.Context(), &result); !errors.Is(err, models.ErrInvalid) {
 			t.Fatalf("expected invalid: %v", err)
 		}
@@ -393,7 +379,7 @@ func TestRegistrationConflictAndValidation(t *testing.T) {
 	if _, err := s.Prepared(context.Background(), &CreateRunInput{SnapshotID: "../bad"}); !errors.Is(err, models.ErrInvalid) {
 		t.Fatal("unsafe snapshot accepted")
 	}
-	if err := s.HandleResult(t.Context(), &events.Result{TaskID: uuid.NewString(), Status: "error"}); err != nil {
+	if err := s.HandleResult(t.Context(), &events.Result{TaskID: uuid.NewString(), Status: "error", ErrorCode: "transient", Error: "temporary failure"}); err != nil {
 		t.Fatal("unknown task should be ignored")
 	}
 }
@@ -401,9 +387,8 @@ func TestRegistrationConflictAndValidation(t *testing.T) {
 func TestPermanentErrorsStopFirstAttempt(t *testing.T) {
 	for _, code := range []string{"deal_too_large", "invalid_input"} {
 		s, repo, _, publisher := fixture(t, 1)
-		s.cfg.ContractV2 = true
 		run := start(t, s)
-		apply(t, s, &events.Result{ContractVersion: 2, TaskID: publisher.tasks[0].ID, Status: "error", ErrorCode: code, Error: "bad deal"})
+		apply(t, s, &events.Result{TaskID: publisher.tasks[0].ID, Status: "error", ErrorCode: code, Error: "bad deal"})
 		s.Tick(t.Context())
 		if len(publisher.tasks) != 1 || repo.data.Runs[run.ID].State != models.Failed {
 			t.Fatalf("%s retried", code)
@@ -411,17 +396,16 @@ func TestPermanentErrorsStopFirstAttempt(t *testing.T) {
 	}
 }
 
-func checkFirstTask(t *testing.T, subject string, first *models.Task) {
-	if first.ContractVersion != models.ContractV2 || subject != "calc.cashflow.v2.tasks" ||
-		first.FirstRowGroup == nil || *first.FirstRowGroup != 0 || first.RowGroupCount != 1 ||
-		first.DealCount != 2 || first.SourceSize != 100 || first.CurvesETag != "curves-etag-1" || first.IDsURI != "" {
-		t.Fatalf("unexpected v2 task: %+v", first)
+func checkFirstTask(t *testing.T, first *models.Task) {
+	if first.FirstRowGroup == nil || *first.FirstRowGroup != 0 || first.RowGroupCount != 1 ||
+		first.DealCount != 2 || first.SourceSize != 100 || first.CurvesETag != "curves-etag-1" {
+		t.Fatalf("unexpected task: %+v", first)
 	}
 }
 
-func checkSecondTask(t *testing.T, subject string, first, second *models.Task) {
-	if second.ID == first.ID || second.Attempt != 2 || subject != "calc.cashflow.v2.tasks" ||
-		second.ContractVersion != first.ContractVersion || second.SourceVersion != first.SourceVersion ||
+func checkSecondTask(t *testing.T, first, second *models.Task) {
+	if second.ID == first.ID || second.Attempt != 2 ||
+		second.SourceVersion != first.SourceVersion ||
 		second.CurvesETag != first.CurvesETag || *second.FirstRowGroup != *first.FirstRowGroup ||
 		second.RowGroupCount != first.RowGroupCount || second.DealCount != first.DealCount {
 		t.Fatalf("retry changed the pinned input: %+v", second)

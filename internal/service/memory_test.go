@@ -52,9 +52,9 @@ func (r *memoryRepo) WithinTx(ctx context.Context, fn func(context.Context) erro
 	}
 	return nil
 }
-func (r *memoryRepo) EnsureRun(ctx context.Context, id, snapshot string, contractVersion int) error {
+func (r *memoryRepo) EnsureRun(ctx context.Context, id, snapshot string) error {
 	if _, ok := r.data.Runs[id]; !ok {
-		r.data.Runs[id] = &models.Run{ID: id, SnapshotID: snapshot, State: models.Waiting, ContractVersion: contractVersion}
+		r.data.Runs[id] = &models.Run{ID: id, SnapshotID: snapshot, State: models.Waiting}
 	}
 	return nil
 }
@@ -221,12 +221,7 @@ func (f *fakeStore) Plan(ctx context.Context, run *models.Run, size, max int) ([
 	}
 	out := []models.Batch{}
 	for i := 0; i < f.count; i++ {
-		out = append(out, models.Batch{ID: uuid.NewSHA1(uuid.NameSpaceURL, []byte(run.ID+strconv.Itoa(i))).String(), RunID: run.ID, Seq: i + 1, DealCount: 2, IDsURI: "s3://artifacts/ids.parquet"})
-		if run.ContractVersion == models.ContractV2 {
-			out[i].IDsURI = ""
-			out[i].FirstRowGroup = &i
-			out[i].RowGroupCount = 1
-		}
+		out = append(out, models.Batch{ID: uuid.NewSHA1(uuid.NameSpaceURL, []byte(run.ID+strconv.Itoa(i))).String(), RunID: run.ID, Seq: i + 1, DealCount: 2, FirstRowGroup: &i, RowGroupCount: 1})
 	}
 	return out, models.ObjectRevision{VersionID: "version-1", ETag: "etag-1", Size: 100}, nil
 }
@@ -253,14 +248,12 @@ func (f *fakeCurveSource) Fetch(_ context.Context, date string) ([]byte, error) 
 
 type fakePublisher struct {
 	tasks     []models.Task
-	subject   string
 	err       error
 	onPublish func(*models.Task)
 }
 
-func (f *fakePublisher) PublishTask(ctx context.Context, subject string, value *models.Task) error {
+func (f *fakePublisher) PublishTask(ctx context.Context, value *models.Task) error {
 	task := *value
-	f.subject = subject
 	f.tasks = append(f.tasks, clone(task))
 	if f.onPublish != nil {
 		f.onPublish(&task)
@@ -275,7 +268,7 @@ func fixture(t *testing.T, count int) (*Service, *memoryRepo, *fakeStore, *fakeP
 	pub := &fakePublisher{}
 	svc, err := NewService(slog.New(slog.NewTextHandler(io.Discard, nil)), repo, store, &fakeCurveSource{}, pub, &Settings{
 		BatchSize: 2, MaxBatches: 100, MaxAttempts: 3, ScanInterval: time.Second,
-		LeaseTTL: time.Minute, PublishTimeout: time.Second, TaskSubject: "calc.cashflow.tasks", TaskSubjectV2: "calc.cashflow.v2.tasks",
+		LeaseTTL: time.Minute, PublishTimeout: time.Second,
 	})
 	if err != nil {
 		t.Fatal(err)

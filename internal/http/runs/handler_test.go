@@ -26,11 +26,6 @@ func (f *fakeService) CreateRun(_ context.Context, in *service.CreateRunInput) (
 	f.input = *in
 	return &models.Run{ID: "run", PlanningToken: "private-implementation-token"}, f.err
 }
-func (f *fakeService) Prepared(_ context.Context, in *service.CreateRunInput) (*models.Run, error) {
-	f.snapshot = in.SnapshotID
-	f.input = *in
-	return &models.Run{ID: "run"}, f.err
-}
 func (f *fakeService) GetRun(context.Context, string) (*models.Run, error) { return nil, f.err }
 func (f *fakeService) GetRunBySnapshot(_ context.Context, snapshot string) (*models.Run, error) {
 	f.snapshot = snapshot
@@ -51,29 +46,18 @@ func request(t *testing.T, svc *fakeService, method, path, body string) *httptes
 	mux.ServeHTTP(response, httptest.NewRequestWithContext(t.Context(), method, path, strings.NewReader(body)))
 	return response
 }
-func TestPreparedCallbackAndRegistration(t *testing.T) {
+func TestRegistration(t *testing.T) {
 	svc := &fakeService{}
-	got := request(t, svc, "POST", "/snapshots/prepared", `{"snapshot_id":"ab12"}`)
-	if got.Code != 200 || svc.snapshot != "ab12" {
-		t.Fatal(got.Code, got.Body.String())
-	}
-	got = request(t, svc, "POST", "/v1/runs", `{"snapshot_id":"ab12","portfolio_id":"p1","report_dttm":"2026-11-16","curves_uri":"s3://curated/curves.parquet"}`)
+	got := request(t, svc, "POST", "/v1/runs", `{"snapshot_id":"ab12","portfolio_id":"p1","report_dttm":"2026-11-16"}`)
 	if got.Code != 200 || svc.input.SnapshotID != "ab12" || strings.Contains(got.Body.String(), "planning_token") {
 		t.Fatal(got.Code, got.Body.String())
 	}
 }
 func TestStrictBoundedJSON(t *testing.T) {
 	for _, body := range []string{`{`, `{"snapshot_id":"ab12","other":1}`, `{"snapshot_id":"ab12"} {}`, `{"snapshot_id":"` + strings.Repeat("a", 1<<20) + `"}`} {
-		if got := request(t, &fakeService{}, "POST", "/snapshots/prepared", body); got.Code != 400 {
+		if got := request(t, &fakeService{}, "POST", "/v1/runs", body); got.Code != 400 {
 			t.Fatal("invalid body accepted", got.Code)
 		}
-	}
-}
-func TestPreparedCallbackPassesOptionalMetadata(t *testing.T) {
-	svc := &fakeService{}
-	got := request(t, svc, "POST", "/snapshots/prepared", `{"snapshot_id":"ab12","portfolio_id":"p1","report_dttm":"2026-11-17","curves_uri":"s3://curated/curves.parquet"}`)
-	if got.Code != 200 || svc.input.PortfolioID != "p1" || svc.input.ReportDate != "2026-11-17" || svc.input.CurvesURI != "s3://curated/curves.parquet" {
-		t.Fatal(got.Code, svc.input)
 	}
 }
 func TestErrorMapping(t *testing.T) {

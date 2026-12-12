@@ -1,7 +1,0 @@
-{
-  "contract_version": 2,
-  "task_id": "80f674cc-5f0f-5221-b532-a6c8aa569e70",
-  "status": "error",
-  "error_code": "input",
-  "error": "prepared object revision changed"
-}

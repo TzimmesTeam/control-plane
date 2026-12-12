@@ -31,6 +31,9 @@ func New(svc Preparer, log *slog.Logger) *grpc.Server {
 }
 
 func (h *handler) NotifyPrepared(ctx context.Context, r *pb.NotifyPreparedRequest) (*pb.NotifyPreparedResponse, error) {
+	if r.GetPreparedUri() == "" || (!r.GetEmptySnapshot() && r.GetReportDttm() == "") {
+		return nil, status.Error(codes.InvalidArgument, "prepared_uri and a report date for nonempty snapshots are required")
+	}
 	run, err := h.svc.Prepared(ctx, &service.CreateRunInput{
 		SnapshotID: r.GetSnapshotId(), PreparedURI: r.GetPreparedUri(), ReportDate: r.GetReportDttm(),
 		SourceETag: r.GetSourceEtag(), SourceVersion: r.GetSourceVersionId(), Empty: r.GetEmptySnapshot(),

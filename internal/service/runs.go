@@ -21,7 +21,6 @@ type CreateRunInput struct {
 	SnapshotID    string `json:"snapshot_id"`
 	PortfolioID   string `json:"portfolio_id,omitempty"`
 	ReportDate    string `json:"report_dttm,omitempty"`
-	CurvesURI     string `json:"curves_uri,omitempty"` // Legacy request field. Curves are fetched during preparation.
 	PreparedURI   string `json:"prepared_uri,omitempty"`
 	SourceVersion string `json:"source_version_id,omitempty"`
 	SourceETag    string `json:"source_etag,omitempty"`
@@ -41,7 +40,6 @@ func (s *Service) CreateRun(ctx context.Context, in *CreateRunInput) (*models.Ru
 	return s.saveInput(ctx, in, false)
 }
 
-// Prepared accepts both the existing snapshot-only callback and optional metadata.
 func (s *Service) Prepared(ctx context.Context, in *CreateRunInput) (*models.Run, error) {
 	return s.saveInput(ctx, in, true)
 }
@@ -58,11 +56,6 @@ func validateInput(in *CreateRunInput) error {
 			return fmt.Errorf("%w: report_dttm must be YYYY-MM-DD", models.ErrInvalid)
 		}
 	}
-	if in.CurvesURI != "" {
-		if _, _, err := s3.ParseURI(in.CurvesURI); err != nil {
-			return fmt.Errorf("%w: curves_uri must be an S3 URI", models.ErrInvalid)
-		}
-	}
 	if in.PreparedURI != "" {
 		if _, _, err := s3.ParseURI(in.PreparedURI); err != nil || strings.HasSuffix(in.PreparedURI, "/") {
 			return fmt.Errorf("%w: prepared_uri must be an S3 object URI", models.ErrInvalid)
@@ -76,13 +69,9 @@ func (s *Service) saveInput(ctx context.Context, in *CreateRunInput, ready bool)
 		return nil, err
 	}
 	id := runID(in.SnapshotID)
-	var version int
-	if s.cfg.ContractV2 {
-		version = models.ContractV2
-	}
 	var result *models.Run
 	err := s.repo.WithinTx(ctx, func(ctx context.Context) error {
-		if err := s.repo.EnsureRun(ctx, id, in.SnapshotID, version); err != nil {
+		if err := s.repo.EnsureRun(ctx, id, in.SnapshotID); err != nil {
 			return err
 		}
 		run, err := s.repo.LockRun(ctx, id)
@@ -143,17 +132,14 @@ func mergeRunInput(run *models.Run, in *CreateRunInput) error {
 }
 
 func (s *Service) applyDefaults(run *models.Run) {
-	if run.ContractVersion == models.ContractV2 && run.EngineVersion == "" {
+	if run.EngineVersion == "" {
 		run.EngineVersion = "v2.1"
 	}
 	if run.PortfolioID == "" {
 		run.PortfolioID = strings.ReplaceAll(s.cfg.DefaultPortfolioID, "{snapshot_id}", run.SnapshotID)
 		run.DefaultedFields = append(run.DefaultedFields, "portfolio_id")
 	}
-	if run.ReportDate == "" && run.ContractVersion != models.ContractV2 {
-		run.ReportDate = s.cfg.DefaultReportDate
-		run.DefaultedFields = append(run.DefaultedFields, "report_dttm")
-	}
+
 }
 func (s *Service) GetRun(ctx context.Context, id string) (*models.Run, error) {
 	return s.repo.GetRun(ctx, id)
@@ -198,8 +184,8 @@ func mergePreparedInput(run *models.Run, in *CreateRunInput, ready bool) error {
 	if in.Empty && (!ready || in.PreparedURI == "") {
 		return fmt.Errorf("%w: empty_snapshot requires a prepared callback with URI", models.ErrInvalid)
 	}
-	if ready && !in.Empty && run.ContractVersion == models.ContractV2 && (run.ReportDate == "" || slices.Contains(run.DefaultedFields, "report_dttm")) {
-		return fmt.Errorf("%w: explicit report_dttm required for v2", models.ErrInvalid)
+	if ready && !in.Empty && (run.ReportDate == "" || slices.Contains(run.DefaultedFields, "report_dttm")) {
+		return fmt.Errorf("%w: explicit report_dttm required", models.ErrInvalid)
 	}
 	if run.State == models.Preparing &&
 		(run.PreparedURI != previous.PreparedURI || run.SourceETag != previous.SourceETag || run.SourceVersion != previous.SourceVersion) {

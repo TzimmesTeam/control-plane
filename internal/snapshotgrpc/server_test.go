@@ -38,3 +38,13 @@ func TestNotifyPrepared(t *testing.T) {
 		}
 	}
 }
+
+func TestRejectIncompleteNotification(t *testing.T) {
+	f := &fakePreparer{}
+	h := &handler{svc: f, log: slog.Default()}
+	for _, req := range []*pb.NotifyPreparedRequest{{SnapshotId: "abc"}, {SnapshotId: "abc", PreparedUri: "s3://bucket/key"}} {
+		if _, err := h.NotifyPrepared(t.Context(), req); status.Code(err) != codes.InvalidArgument || f.input.SnapshotID != "" {
+			t.Fatalf("incomplete notification reached service: %v", err)
+		}
+	}
+}
