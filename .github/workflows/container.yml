@@ -50,4 +50,12 @@ jobs:
           cache-to: type=gha,mode=max,scope=container-${{ matrix.arch }}
           provenance: false
           sbom: false
-
+      - name: Build auxiliary image
+        if: matrix.arch == 'amd64'
+        uses: docker/build-push-action@v6
+        with:
+          context: tools/curves_mock
+          file: tools/curves_mock/Dockerfile
+          push: false
+          cache-from: type=gha,scope=aux
+          cache-to: type=gha,scope=aux,mode=max

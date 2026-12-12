@@ -76,6 +76,7 @@ jobs:
     needs: inspect
     if: needs.inspect.outputs.module == 'true'
     uses: ./.github/workflows/test.yml
+    secrets: inherit
 
   build:
     needs: inspect
