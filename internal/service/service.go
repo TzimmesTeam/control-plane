@@ -68,11 +68,8 @@ func NewService(log *slog.Logger, repo Repository, store ObjectStore, curves Cur
 	if repo == nil || store == nil || curves == nil || pub == nil {
 		return nil, fmt.Errorf("service: missing dependency")
 	}
-	if cfg == nil || cfg.BatchSize < 1 || cfg.MaxBatches < 1 || cfg.MaxAttempts < 1 || cfg.ScanInterval <= 0 || cfg.QueueTTL < 0 || cfg.LeaseTTL > (1<<62-1) || cfg.LeaseTTL <= 0 || cfg.PublishTimeout <= 0 || cfg.TaskSubject == "" {
-		return nil, fmt.Errorf("service: invalid settings")
-	}
-	if cfg.ContractV2 && cfg.TaskSubjectV2 == "" {
-		return nil, fmt.Errorf("service: missing v2 task subject")
+	if err := cfg.validate(); err != nil {
+		return nil, err
 	}
 	if log == nil {
 		log = slog.Default()
@@ -185,4 +182,14 @@ func (s *Service) dispatch(ctx context.Context) {
 			return
 		}
 	}
+}
+
+func (cfg *Settings) validate() error {
+	if cfg == nil || cfg.BatchSize < 1 || cfg.MaxBatches < 1 || cfg.MaxAttempts < 1 || cfg.ScanInterval <= 0 || cfg.QueueTTL < 0 || cfg.LeaseTTL > (1<<62-1) || cfg.LeaseTTL <= 0 || cfg.PublishTimeout <= 0 || cfg.TaskSubject == "" {
+		return fmt.Errorf("service: invalid settings")
+	}
+	if cfg.ContractV2 && cfg.TaskSubjectV2 == "" {
+		return fmt.Errorf("service: missing v2 task subject")
+	}
+	return nil
 }

@@ -17,8 +17,8 @@ func (s *Service) HandleResult(ctx context.Context, event *events.Result) error 
 		return fmt.Errorf("%w: invalid task_id", models.ErrInvalid)
 	}
 	if event.Status == "progress" {
-		if event.ContractVersion != models.ContractV2 || event.Processed == nil || *event.Processed < 0 {
-			return fmt.Errorf("%w: invalid task progress", models.ErrInvalid)
+		if err := validateProgress(event); err != nil {
+			return err
 		}
 		return s.transition(ctx, event, false)
 	}
@@ -67,10 +67,7 @@ func (s *Service) transition(ctx context.Context, event *events.Result, expired 
 			return fmt.Errorf("%w: result contract_version differs from task", models.ErrInvalid)
 		}
 		if event.Status == "progress" {
-			if *event.Processed > int64(delivery.Task.DealCount) {
-				return fmt.Errorf("%w: progress exceeds task size", models.ErrInvalid)
-			}
-			return s.repo.RecordProgress(ctx, event.TaskID, *event.Processed, 2*s.cfg.LeaseTTL)
+			return s.recordProgress(ctx, event, &delivery.Task)
 		}
 		return s.finishCurrentTask(ctx, run, &delivery.Task, event)
 	})
@@ -141,4 +138,18 @@ func (s *Service) retry(ctx context.Context, run *models.Run, batch *models.Batc
 	batch.TaskID = next.ID
 	batch.Error = reason
 	return s.repo.SaveBatch(ctx, batch)
+}
+
+func validateProgress(event *events.Result) error {
+	if event.ContractVersion != models.ContractV2 || event.Processed == nil || *event.Processed < 0 {
+		return fmt.Errorf("%w: invalid task progress", models.ErrInvalid)
+	}
+	return nil
+}
+
+func (s *Service) recordProgress(ctx context.Context, event *events.Result, task *models.Task) error {
+	if *event.Processed > int64(task.DealCount) {
+		return fmt.Errorf("%w: progress exceeds task size", models.ErrInvalid)
+	}
+	return s.repo.RecordProgress(ctx, event.TaskID, *event.Processed, 2*s.cfg.LeaseTTL)
 }

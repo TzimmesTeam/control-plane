@@ -148,11 +148,7 @@ func TestV2AcceptanceRequiresTheCurrentCommittedAttempt(t *testing.T) {
 	s.cfg.ContractV2 = true
 	run := start(t, s)
 	first := publisher.tasks[0]
-	if first.ContractVersion != models.ContractV2 || publisher.subject != "calc.cashflow.v2.tasks" ||
-		first.FirstRowGroup == nil || *first.FirstRowGroup != 0 || first.RowGroupCount != 1 ||
-		first.DealCount != 2 || first.SourceSize != 100 || first.CurvesETag != "curves-etag-1" || first.IDsURI != "" {
-		t.Fatalf("unexpected v2 task: %+v", first)
-	}
+	checkFirstTask(t, publisher.subject, &first)
 	if err := s.HandleResult(t.Context(), &events.Result{TaskID: first.ID, Status: "success"}); !errors.Is(err, models.ErrInvalid) {
 		t.Fatalf("legacy result for a v2 task: %v", err)
 	}
@@ -168,12 +164,7 @@ func TestV2AcceptanceRequiresTheCurrentCommittedAttempt(t *testing.T) {
 	}
 	restarted.Tick(t.Context())
 	second := publisher.tasks[1]
-	if second.ID == first.ID || second.Attempt != 2 || publisher.subject != "calc.cashflow.v2.tasks" ||
-		second.ContractVersion != first.ContractVersion || second.SourceVersion != first.SourceVersion ||
-		second.CurvesETag != first.CurvesETag || *second.FirstRowGroup != *first.FirstRowGroup ||
-		second.RowGroupCount != first.RowGroupCount || second.DealCount != first.DealCount {
-		t.Fatalf("retry changed the pinned input: %+v", second)
-	}
+	checkSecondTask(t, publisher.subject, &first, &second)
 	repo.completed[first.ID] = first.DealCount
 	apply(t, restarted, success(&first))
 	if err := restarted.HandleResult(t.Context(), success(&second)); err == nil || errors.Is(err, models.ErrInvalid) {
@@ -417,5 +408,22 @@ func TestPermanentErrorsStopFirstAttempt(t *testing.T) {
 		if len(publisher.tasks) != 1 || repo.data.Runs[run.ID].State != models.Failed {
 			t.Fatalf("%s retried", code)
 		}
+	}
+}
+
+func checkFirstTask(t *testing.T, subject string, first *models.Task) {
+	if first.ContractVersion != models.ContractV2 || subject != "calc.cashflow.v2.tasks" ||
+		first.FirstRowGroup == nil || *first.FirstRowGroup != 0 || first.RowGroupCount != 1 ||
+		first.DealCount != 2 || first.SourceSize != 100 || first.CurvesETag != "curves-etag-1" || first.IDsURI != "" {
+		t.Fatalf("unexpected v2 task: %+v", first)
+	}
+}
+
+func checkSecondTask(t *testing.T, subject string, first, second *models.Task) {
+	if second.ID == first.ID || second.Attempt != 2 || subject != "calc.cashflow.v2.tasks" ||
+		second.ContractVersion != first.ContractVersion || second.SourceVersion != first.SourceVersion ||
+		second.CurvesETag != first.CurvesETag || *second.FirstRowGroup != *first.FirstRowGroup ||
+		second.RowGroupCount != first.RowGroupCount || second.DealCount != first.DealCount {
+		t.Fatalf("retry changed the pinned input: %+v", second)
 	}
 }

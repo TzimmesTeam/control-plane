@@ -138,14 +138,14 @@ func (c *Client) Plan(ctx context.Context, run *models.Run, batchSize, maxBatche
 		reader := &pinnedReader{
 			ctx: ctx, core: minio.Core{Client: c.mc}, bucket: bucket, key: key, revision: revision,
 		}
-		batches, err := planRowGroups(ctx, run.ID, reader, revision.Size, batchSize, maxBatches)
-		return batches, revision, err
+		batches, planErr := planRowGroups(ctx, run.ID, reader, revision.Size, batchSize, maxBatches)
+		return batches, revision, planErr
 	}
 
 	options := minio.GetObjectOptions{VersionID: revision.VersionID}
 	if revision.ETag != "" {
-		if err := options.SetMatchETag(revision.ETag); err != nil {
-			return nil, models.ObjectRevision{}, err
+		if matchErr := options.SetMatchETag(revision.ETag); matchErr != nil {
+			return nil, models.ObjectRevision{}, matchErr
 		}
 	}
 	object, err := c.mc.GetObject(ctx, bucket, key, options)

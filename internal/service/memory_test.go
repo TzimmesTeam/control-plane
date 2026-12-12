@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -220,7 +221,7 @@ func (f *fakeStore) Plan(ctx context.Context, run *models.Run, size, max int) ([
 	}
 	out := []models.Batch{}
 	for i := 0; i < f.count; i++ {
-		out = append(out, models.Batch{ID: uuid.NewSHA1(uuid.NameSpaceURL, []byte(run.ID+string(rune(i)))).String(), RunID: run.ID, Seq: i + 1, DealCount: 2, IDsURI: "s3://artifacts/ids.parquet"})
+		out = append(out, models.Batch{ID: uuid.NewSHA1(uuid.NameSpaceURL, []byte(run.ID+strconv.Itoa(i))).String(), RunID: run.ID, Seq: i + 1, DealCount: 2, IDsURI: "s3://artifacts/ids.parquet"})
 		if run.ContractVersion == models.ContractV2 {
 			out[i].IDsURI = ""
 			out[i].FirstRowGroup = &i

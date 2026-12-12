@@ -89,26 +89,8 @@ func (s *Service) saveInput(ctx context.Context, in *CreateRunInput, ready bool)
 		if err != nil {
 			return err
 		}
-		previous := *run
-		if err := mergeRunInput(run, in); err != nil {
+		if err := mergePreparedInput(run, in, ready); err != nil {
 			return err
-		}
-		if in.Empty && (!ready || in.PreparedURI == "") {
-			return fmt.Errorf("%w: empty_snapshot requires a prepared callback with URI", models.ErrInvalid)
-		}
-		if ready && !in.Empty && run.ContractVersion == models.ContractV2 && (run.ReportDate == "" || slices.Contains(run.DefaultedFields, "report_dttm")) {
-			return fmt.Errorf("%w: explicit report_dttm required for v2", models.ErrInvalid)
-		}
-		if run.State == models.Preparing &&
-			(run.PreparedURI != previous.PreparedURI || run.SourceETag != previous.SourceETag || run.SourceVersion != previous.SourceVersion) {
-			// A callback can supply missing source metadata after the scanner claims the run.
-			// Fence that plan before persisting the more precise input.
-			run.State = models.Waiting
-			run.PlanningToken = ""
-			run.PlanningUntil = time.Time{}
-			if run.PlanningAttempts > 0 {
-				run.PlanningAttempts--
-			}
 		}
 		if run.State != models.Waiting {
 			result = run
@@ -118,16 +100,8 @@ func (s *Service) saveInput(ctx context.Context, in *CreateRunInput, ready bool)
 			}
 			return nil
 		}
-		s.applyDefaults(run)
-		if err := validateInput(&CreateRunInput{SnapshotID: run.SnapshotID, PortfolioID: run.PortfolioID, ReportDate: run.ReportDate}); err != nil {
+		if err := s.prepareWaitingRun(run, ready, in.Empty); err != nil {
 			return err
-		}
-		if ready {
-			run.Ready = true
-			if in.Empty {
-				run.State = models.Failed
-				run.Error = "prepared snapshot contains no accepted deals"
-			}
 		}
 		if err := s.repo.SaveRun(ctx, run); err != nil {
 			return err
@@ -214,4 +188,44 @@ func (s *Service) CancelRun(ctx context.Context, id string) (*models.Run, error)
 		return nil
 	})
 	return result, err
+}
+
+func mergePreparedInput(run *models.Run, in *CreateRunInput, ready bool) error {
+	previous := *run
+	if err := mergeRunInput(run, in); err != nil {
+		return err
+	}
+	if in.Empty && (!ready || in.PreparedURI == "") {
+		return fmt.Errorf("%w: empty_snapshot requires a prepared callback with URI", models.ErrInvalid)
+	}
+	if ready && !in.Empty && run.ContractVersion == models.ContractV2 && (run.ReportDate == "" || slices.Contains(run.DefaultedFields, "report_dttm")) {
+		return fmt.Errorf("%w: explicit report_dttm required for v2", models.ErrInvalid)
+	}
+	if run.State == models.Preparing &&
+		(run.PreparedURI != previous.PreparedURI || run.SourceETag != previous.SourceETag || run.SourceVersion != previous.SourceVersion) {
+		// A callback can supply missing source metadata after the scanner claims the run.
+		// Fence that plan before persisting the more precise input.
+		run.State = models.Waiting
+		run.PlanningToken = ""
+		run.PlanningUntil = time.Time{}
+		if run.PlanningAttempts > 0 {
+			run.PlanningAttempts--
+		}
+	}
+	return nil
+}
+
+func (s *Service) prepareWaitingRun(run *models.Run, ready, empty bool) error {
+	s.applyDefaults(run)
+	if err := validateInput(&CreateRunInput{SnapshotID: run.SnapshotID, PortfolioID: run.PortfolioID, ReportDate: run.ReportDate}); err != nil {
+		return err
+	}
+	if ready {
+		run.Ready = true
+		if empty {
+			run.State = models.Failed
+			run.Error = "prepared snapshot contains no accepted deals"
+		}
+	}
+	return nil
 }

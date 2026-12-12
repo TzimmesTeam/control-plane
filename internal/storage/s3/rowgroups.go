@@ -130,7 +130,7 @@ func planRowGroups(ctx context.Context, runID string, reader io.ReaderAt, size i
 		count += rows
 	}
 	if total != footer.NumRows {
-		return nil, fmt.Errorf("Parquet row-group counts differ from the file row count")
+		return nil, fmt.Errorf("parquet row-group counts differ from the file row count")
 	}
 	if count > 0 {
 		if err := addBatch(len(footer.RowGroups)); err != nil {

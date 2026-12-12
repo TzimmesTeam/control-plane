@@ -110,38 +110,7 @@ func TestPreparedRevisionFencesAPlanAndConflictsAfterPinning(t *testing.T) {
 func TestPreregisteredRunWaitsForPublicationWithoutSpendingAttempts(t *testing.T) {
 	for _, mode := range []string{"resolved by callback", "known URI without callback"} {
 		t.Run(mode, func(t *testing.T) {
-			s, repo, store, publisher := fixture(t, 1)
-			s.cfg.MaxAttempts = 1
-			s.cfg.ContractV2 = true
-			input := CreateRunInput{SnapshotID: "ab12", ReportDate: "2026-11-16"}
-			uri := "s3://curated/prepared.parquet"
-			if mode == "known URI without callback" {
-				input.PreparedURI = uri
-				store.planErr = models.ErrPreparedNotFound
-			} else {
-				store.resolveErr = models.ErrPreparedNotFound
-			}
-			run, err := s.CreateRun(t.Context(), &input)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for range 3 {
-				s.Tick(t.Context())
-			}
-			if pending := repo.data.Runs[run.ID]; pending.State != models.Waiting || pending.PlanningAttempts != 0 || pending.Error != "" {
-				t.Fatalf("waiting for publication spent the preparation budget: %+v", pending)
-			}
-			if mode == "resolved by callback" {
-				input.PreparedURI, input.SourceETag = uri, "etag-1"
-				if confirmed, err := s.Prepared(t.Context(), &input); err != nil || confirmed.ID != run.ID {
-					t.Fatalf("callback after preregistration: %v, %v", confirmed, err)
-				}
-			}
-			store.planErr = nil
-			s.Tick(t.Context())
-			if current := repo.data.Runs[run.ID]; current.State != models.Running || current.PlanningAttempts != 1 || len(publisher.tasks) != 1 {
-				t.Fatalf("published source did not resume preregistered run: %+v", current)
-			}
+			checkPublication(t, mode)
 		})
 	}
 }
@@ -226,5 +195,40 @@ func TestEmptySnapshotIsTerminalWithoutInventingDate(t *testing.T) {
 	s.Tick(t.Context())
 	if len(pub.tasks) != 0 {
 		t.Fatal("empty snapshot was scheduled")
+	}
+}
+
+func checkPublication(t *testing.T, mode string) {
+	s, repo, store, publisher := fixture(t, 1)
+	s.cfg.MaxAttempts = 1
+	s.cfg.ContractV2 = true
+	input := CreateRunInput{SnapshotID: "ab12", ReportDate: "2026-11-16"}
+	uri := "s3://curated/prepared.parquet"
+	if mode == "known URI without callback" {
+		input.PreparedURI = uri
+		store.planErr = models.ErrPreparedNotFound
+	} else {
+		store.resolveErr = models.ErrPreparedNotFound
+	}
+	run, err := s.CreateRun(t.Context(), &input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		s.Tick(t.Context())
+	}
+	if pending := repo.data.Runs[run.ID]; pending.State != models.Waiting || pending.PlanningAttempts != 0 || pending.Error != "" {
+		t.Fatalf("waiting for publication spent the preparation budget: %+v", pending)
+	}
+	if mode == "resolved by callback" {
+		input.PreparedURI, input.SourceETag = uri, "etag-1"
+		if confirmed, err := s.Prepared(t.Context(), &input); err != nil || confirmed.ID != run.ID {
+			t.Fatalf("callback after preregistration: %v, %v", confirmed, err)
+		}
+	}
+	store.planErr = nil
+	s.Tick(t.Context())
+	if current := repo.data.Runs[run.ID]; current.State != models.Running || current.PlanningAttempts != 1 || len(publisher.tasks) != 1 {
+		t.Fatalf("published source did not resume preregistered run: %+v", current)
 	}
 }

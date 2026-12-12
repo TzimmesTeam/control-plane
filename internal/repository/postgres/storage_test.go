@@ -95,7 +95,7 @@ func applyMigrations(t *testing.T, repo *Repository, files ...string) {
 		if readErr != nil {
 			t.Fatal(readErr)
 		}
-		if _, execErr := repo.db.ExecContext(t.Context(), string(migration)); execErr != nil {
+		if _, execErr := repo.db.ExecContext(t.Context(), string(migration)); execErr != nil { // #nosec G701 -- SQL comes from trusted infrastructure migrations in the test fixture.
 			t.Fatal(execErr)
 		}
 	}
@@ -185,9 +185,9 @@ func TestProgressCannotRenewLostSibling(t *testing.T) {
 	if err := r.EnsureRun(ctx, runID, runID, models.ContractV2); err != nil {
 		t.Fatal(err)
 	}
-	run, err := r.GetRun(ctx, runID)
-	if err != nil {
-		t.Fatal(err)
+	run, getErr := r.GetRun(ctx, runID)
+	if getErr != nil {
+		t.Fatal(getErr)
 	}
 	run.State, run.CurvesURI = models.Running, "s3://curves/test"
 	if err := r.SaveRun(ctx, run); err != nil {
@@ -277,26 +277,7 @@ func TestPostgresAcceptedAttemptRollsBackWithBatch(t *testing.T) {
 		if _, err := r.LockRun(ctx, batch.RunID); err != nil {
 			return err
 		}
-		// If there is no worker migration in the test database, this transaction
-		// supplies the compatible marker table and rolls it back on exit.
-		_, err := r.q(ctx).ExecContext(ctx, `
-CREATE SCHEMA IF NOT EXISTS worker_results;
-CREATE TABLE IF NOT EXISTS worker_results.completed_attempts (
-	run_id UUID NOT NULL, batch_id UUID NOT NULL, task_id UUID NOT NULL,
-	deal_count BIGINT NOT NULL, cashflow_count BIGINT NOT NULL, pv_count BIGINT NOT NULL
-)`)
-		if err != nil {
-			return err
-		}
-		if err := r.AcceptAttempt(ctx, batch); err == nil {
-			return errors.New("accepted attempt without a completion marker")
-		}
-		_, err = r.q(ctx).ExecContext(ctx, `INSERT INTO worker_results.completed_attempts
- (run_id,batch_id,task_id,deal_count,cashflow_count,pv_count) VALUES($1,$2,$3,2,2,14)`, batch.RunID, batch.ID, batch.TaskID)
-		if err != nil {
-			return err
-		}
-		if err := r.AcceptAttempt(ctx, batch); err != nil {
+		if err := acceptTestAttempt(ctx, r, batch); err != nil {
 			return err
 		}
 		finished := *batch
@@ -305,9 +286,9 @@ CREATE TABLE IF NOT EXISTS worker_results.completed_attempts (
 			return err
 		}
 		var accepted string
-		err = r.q(ctx).QueryRowContext(ctx, `SELECT task_id FROM cp_accepted_attempts WHERE run_id=$1 AND batch_id=$2`, batch.RunID, batch.ID).Scan(&accepted)
-		if err != nil || accepted != batch.TaskID {
-			t.Fatalf("read accepted pointer inside transaction: %s, %v", accepted, err)
+		readErr := r.q(ctx).QueryRowContext(ctx, `SELECT task_id FROM cp_accepted_attempts WHERE run_id=$1 AND batch_id=$2`, batch.RunID, batch.ID).Scan(&accepted)
+		if readErr != nil || accepted != batch.TaskID {
+			t.Fatalf("read accepted pointer inside transaction: %s, %v", accepted, readErr)
 		}
 		return rollback
 	})
@@ -422,4 +403,30 @@ func testBatchProgress(t *testing.T, ctx context.Context, r *Repository, runID, 
 	if err != nil || len(batches) != 1 {
 		t.Fatal(batches, err)
 	}
+}
+
+func acceptTestAttempt(ctx context.Context, r *Repository, batch *models.Batch) error {
+	// If there is no worker migration in the test database, this transaction
+	// supplies the compatible marker table and rolls it back on exit.
+	_, schemaErr := r.q(ctx).ExecContext(ctx, `
+CREATE SCHEMA IF NOT EXISTS worker_results;
+CREATE TABLE IF NOT EXISTS worker_results.completed_attempts (
+	run_id UUID NOT NULL, batch_id UUID NOT NULL, task_id UUID NOT NULL,
+	deal_count BIGINT NOT NULL, cashflow_count BIGINT NOT NULL, pv_count BIGINT NOT NULL
+)`)
+	if schemaErr != nil {
+		return schemaErr
+	}
+	if err := r.AcceptAttempt(ctx, batch); err == nil {
+		return errors.New("accepted attempt without a completion marker")
+	}
+	_, insertErr := r.q(ctx).ExecContext(ctx, `INSERT INTO worker_results.completed_attempts
+ (run_id,batch_id,task_id,deal_count,cashflow_count,pv_count) VALUES($1,$2,$3,2,2,14)`, batch.RunID, batch.ID, batch.TaskID)
+	if insertErr != nil {
+		return insertErr
+	}
+	if err := r.AcceptAttempt(ctx, batch); err != nil {
+		return err
+	}
+	return nil
 }
