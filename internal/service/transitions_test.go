@@ -16,7 +16,7 @@ import (
 )
 
 func success(task *models.Task) *events.Result {
-	return &events.Result{TaskID: task.ID, Status: "success"}
+	return &events.Result{ContractVersion: task.ContractVersion, TaskID: task.ID, Status: "success"}
 }
 func apply(t *testing.T, s *Service, event *events.Result) {
 	t.Helper()
@@ -92,6 +92,23 @@ func TestBatchPipelineFinishesAfterAllCashflowWrites(t *testing.T) {
 	}
 }
 
+func TestLegacyDatabaseResultRequiresMarker(t *testing.T) {
+	s, repo, _, pub := fixture(t, 1)
+	run := start(t, s)
+	task := pub.tasks[0]
+	event := success(&task)
+	event.DatabaseResult = true
+	if err := s.HandleResult(t.Context(), event); err == nil {
+		t.Fatal("accepted a legacy database result without a marker")
+	}
+	repo.completed[task.ID] = repo.data.Batches[task.BatchID].DealCount
+	apply(t, s, event)
+	apply(t, s, event)
+	if !repo.data.Runs[run.ID].ResultsReady || repo.data.Accepted[task.BatchID] != task.ID {
+		t.Fatal("legacy result missing from accepted views")
+	}
+}
+
 func TestCashflowRejectsLegacyS3Success(t *testing.T) {
 	s, r, _, pub := fixture(t, 1)
 	run := start(t, s)
@@ -124,6 +141,62 @@ func TestRetriesFenceLateResultsAndStopAtLimit(t *testing.T) {
 	}
 	if pub.tasks[0].ID == pub.tasks[1].ID || pub.tasks[0].CurvesURI != pub.tasks[1].CurvesURI || len(s.curves.(*fakeCurveSource).dates) != 1 {
 		t.Fatal("retry did not get a new task ID and reuse curves")
+	}
+}
+func TestV2AcceptanceRequiresTheCurrentCommittedAttempt(t *testing.T) {
+	s, repo, store, publisher := fixture(t, 1)
+	s.cfg.ContractV2 = true
+	run := start(t, s)
+	first := publisher.tasks[0]
+	if first.ContractVersion != models.ContractV2 || publisher.subject != "calc.cashflow.v2.tasks" ||
+		first.FirstRowGroup == nil || *first.FirstRowGroup != 0 || first.RowGroupCount != 1 ||
+		first.DealCount != 2 || first.SourceSize != 100 || first.CurvesETag != "curves-etag-1" || first.IDsURI != "" {
+		t.Fatalf("unexpected v2 task: %+v", first)
+	}
+	if err := s.HandleResult(t.Context(), &events.Result{TaskID: first.ID, Status: "success"}); !errors.Is(err, models.ErrInvalid) {
+		t.Fatalf("legacy result for a v2 task: %v", err)
+	}
+	if err := s.HandleResult(t.Context(), &events.Result{ContractVersion: 2, TaskID: first.ID, Status: "error", Error: "worker failed"}); !errors.Is(err, models.ErrInvalid) {
+		t.Fatalf("error without error_code was accepted: %v", err)
+	}
+	repo.data.Tasks[first.ID].LeaseUntil = time.Now().Add(-time.Minute)
+	settings := s.cfg
+	settings.ContractV2 = false
+	restarted, err := NewService(s.log, repo, store, s.curves, publisher, &settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.Tick(t.Context())
+	second := publisher.tasks[1]
+	if second.ID == first.ID || second.Attempt != 2 || publisher.subject != "calc.cashflow.v2.tasks" ||
+		second.ContractVersion != first.ContractVersion || second.SourceVersion != first.SourceVersion ||
+		second.CurvesETag != first.CurvesETag || *second.FirstRowGroup != *first.FirstRowGroup ||
+		second.RowGroupCount != first.RowGroupCount || second.DealCount != first.DealCount {
+		t.Fatalf("retry changed the pinned input: %+v", second)
+	}
+	repo.completed[first.ID] = first.DealCount
+	apply(t, restarted, success(&first))
+	if err := restarted.HandleResult(t.Context(), success(&second)); err == nil || errors.Is(err, models.ErrInvalid) {
+		t.Fatalf("missing marker must be retriable: %v", err)
+	}
+	repo.completed[second.ID] = second.DealCount - 1
+	if err := restarted.HandleResult(t.Context(), success(&second)); err == nil {
+		t.Fatal("accepted a marker with a different deal count")
+	}
+	repo.completed[second.ID] = second.DealCount
+	repo.failSaveBatch = true
+	if err := restarted.HandleResult(t.Context(), success(&second)); err == nil {
+		t.Fatal("expected a batch update error")
+	}
+	if len(repo.data.Accepted) != 0 || repo.data.Tasks[second.ID].State != "sent" || repo.data.Runs[run.ID].ResultsReady {
+		t.Fatal("acceptance pointer escaped a failed state transaction")
+	}
+	repo.failSaveBatch = false
+	apply(t, restarted, success(&second))
+	apply(t, restarted, success(&second))
+	apply(t, restarted, success(&first))
+	if len(repo.data.Accepted) != 1 || repo.data.Accepted[first.BatchID] != second.ID || !repo.data.Runs[run.ID].ResultsReady {
+		t.Fatal("acceptance did not publish exactly the current attempt")
 	}
 }
 func TestStateAndOutboxRollbackTogether(t *testing.T) {
@@ -331,5 +404,18 @@ func TestRegistrationConflictAndValidation(t *testing.T) {
 	}
 	if err := s.HandleResult(t.Context(), &events.Result{TaskID: uuid.NewString(), Status: "error"}); err != nil {
 		t.Fatal("unknown task should be ignored")
+	}
+}
+
+func TestPermanentErrorsStopFirstAttempt(t *testing.T) {
+	for _, code := range []string{"deal_too_large", "invalid_input"} {
+		s, repo, _, publisher := fixture(t, 1)
+		s.cfg.ContractV2 = true
+		run := start(t, s)
+		apply(t, s, &events.Result{ContractVersion: 2, TaskID: publisher.tasks[0].ID, Status: "error", ErrorCode: code, Error: "bad deal"})
+		s.Tick(t.Context())
+		if len(publisher.tasks) != 1 || repo.data.Runs[run.ID].State != models.Failed {
+			t.Fatalf("%s retried", code)
+		}
 	}
 }

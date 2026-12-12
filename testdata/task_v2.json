@@ -1,0 +1,19 @@
+{
+  "contract_version": 2,
+  "stage": "cashflow",
+  "task_id": "80f674cc-5f0f-5221-b532-a6c8aa569e70",
+  "run_id": "9634caf7-c33d-57ff-ba6e-ae1d4f0205ca",
+  "batch_id": "e3caf07a-30ef-58d4-bedc-637fed6238aa",
+  "attempt": 1,
+  "snapshot_id": "ab12",
+  "portfolio_id": "portfolio-1",
+  "report_dttm": "2026-11-16",
+  "source_uri": "s3://curated/snapshots/ab12/deals.parquet",
+  "source_size_bytes": 2048,
+  "source_etag": "8e279d18773ea6db11b627db075e4e63",
+  "first_row_group": 0,
+  "row_group_count": 2,
+  "deal_count": 4,
+  "curves_uri": "s3://curated/curve_snapshots/run_id=9634caf7-c33d-57ff-ba6e-ae1d4f0205ca/plan=example/curves.parquet",
+  "curves_etag": "13b2c2e94f3bbb0ca96fed570816dc94"
+}

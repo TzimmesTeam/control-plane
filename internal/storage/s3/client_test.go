@@ -127,7 +127,7 @@ func TestResolveSnapshotAcrossDatesAndRejectAmbiguity(t *testing.T) {
 	if _, err := client.Resolve(context.Background(), "ab12"); err == nil {
 		t.Fatal("ambiguous snapshot accepted")
 	}
-	if _, err := client.Resolve(context.Background(), "missing"); err == nil {
+	if _, err := client.Resolve(context.Background(), "missing"); !errors.Is(err, models.ErrPreparedNotFound) {
 		t.Fatal("missing snapshot accepted")
 	}
 }
@@ -146,5 +146,29 @@ func TestPreparedKeyMustIdentifySnapshot(t *testing.T) {
 	uri, err := c.Resolve(context.Background(), "ab12")
 	if err != nil || uri != "s3://curated/snapshots/ab12/deals.parquet" {
 		t.Fatal(uri, err)
+	}
+}
+
+func TestPlanClassifiesAnUnpublishedObject(t *testing.T) {
+	mc, err := minio.New("localhost:9000", &minio.Options{
+		Region: "us-east-1",
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method != http.MethodHead {
+				t.Errorf("expected a HEAD request, got %s", r.Method)
+			}
+			return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &Client{mc: mc}
+	run := &models.Run{PreparedURI: "s3://curated/prepared/deals.parquet"}
+	if _, _, err := store.Plan(t.Context(), run, 2, 10); !errors.Is(err, models.ErrPreparedNotFound) {
+		t.Fatalf("missing object error: %v", err)
+	}
+	run.SourceVersion = "uploaded-version"
+	if _, _, err := store.Plan(t.Context(), run, 2, 10); !errors.Is(err, models.ErrConflict) {
+		t.Fatalf("missing version error: %v", err)
 	}
 }

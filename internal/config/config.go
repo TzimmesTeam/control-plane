@@ -35,11 +35,13 @@ type Config struct {
 		Path    string `yaml:"path" env:"CURVES_PATH" env-default:"/api/v1/curves"`
 	} `yaml:"curves"`
 	Run struct {
+		ContractV2         bool          `yaml:"contract_v2" env:"RUN_CONTRACT_V2" env-default:"false"`
 		DefaultPortfolioID string        `yaml:"default_portfolio_id" env:"RUN_DEFAULT_PORTFOLIO_ID" env-default:"{snapshot_id}"`
 		DefaultReportDate  string        `yaml:"default_report_dttm" env:"RUN_DEFAULT_REPORT_DTTM" env-default:"1970-01-01"`
 		BatchSize          int           `yaml:"batch_size" env:"RUN_BATCH_SIZE" env-default:"10000"`
 		MaxBatches         int           `yaml:"max_batches" env:"RUN_MAX_BATCHES" env-default:"10000"`
 		MaxAttempts        int           `yaml:"max_attempts" env:"RUN_MAX_ATTEMPTS" env-default:"3"`
+		QueueTTL           time.Duration `yaml:"queue_ttl" env:"RUN_QUEUE_TTL" env-default:"30m"`
 		LeaseTTL           time.Duration `yaml:"lease_ttl" env:"RUN_LEASE_TTL" env-default:"10m"`
 		ScanInterval       time.Duration `yaml:"scan_interval" env:"RUN_SCAN_INTERVAL" env-default:"2s"`
 		PublishTimeout     time.Duration `yaml:"publish_timeout" env:"RUN_PUBLISH_TIMEOUT" env-default:"5s"`

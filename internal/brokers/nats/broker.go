@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"runtime/debug"
 	"time"
 
@@ -20,12 +21,12 @@ type EventHandler interface {
 	HandleResult(context.Context, *events.Result) error
 }
 type Broker struct {
-	nc       *natsgo.Conn
-	js       jetstream.JetStream
-	stream   string
-	prefix   string
-	log      *slog.Logger
-	consumer jetstream.ConsumeContext
+	nc        *natsgo.Conn
+	js        jetstream.JetStream
+	stream    string
+	prefix    string
+	log       *slog.Logger
+	consumers []jetstream.ConsumeContext
 }
 
 func New(ctx context.Context, url, stream, prefix string, log *slog.Logger) (*Broker, error) {
@@ -66,36 +67,66 @@ func (b *Broker) Ping(ctx context.Context) error {
 	return nil
 }
 func (b *Broker) Start(ctx, consumerCtx context.Context, handler EventHandler) error {
-	consumer, err := b.js.CreateOrUpdateConsumer(ctx, b.stream, jetstream.ConsumerConfig{
-		Durable: "control-plane-cashflow", FilterSubject: b.prefix + ".cashflow.events",
-		AckPolicy: jetstream.AckExplicitPolicy, MaxDeliver: -1, AckWait: time.Minute, MaxAckPending: 32,
-	})
-	if err != nil {
-		return err
+	routes := []struct {
+		durable string
+		suffix  string
+		version int
+	}{
+		{durable: "control-plane-cashflow", suffix: ".cashflow.events"},
+		{durable: "control-plane-cashflow-v2", suffix: ".cashflow.v2.events", version: models.ContractV2},
 	}
-	b.consumer, err = consumer.Consume(func(msg jetstream.Msg) {
-		handleCtx, cancel := context.WithTimeout(consumerCtx, 30*time.Second)
-		defer cancel()
-		routeErr := b.route(handleCtx, handler, msg.Data())
-		var settle error
-		switch {
-		case errors.Is(routeErr, models.ErrInvalid):
-			settle = msg.Term()
-		case routeErr != nil:
-			settle = msg.NakWithDelay(2 * time.Second)
-		default:
-			settle = msg.Ack()
+	ackWait := time.Minute
+	if os.Getenv("CP_TEST_DROP_ACK") == "true" {
+		ackWait = 3 * time.Second
+	}
+	for _, route := range routes {
+		consumer, err := b.js.CreateOrUpdateConsumer(ctx, b.stream, jetstream.ConsumerConfig{
+			Durable: route.durable, FilterSubject: b.prefix + route.suffix,
+			AckPolicy: jetstream.AckExplicitPolicy, MaxDeliver: -1, AckWait: ackWait, MaxAckPending: 32,
+		})
+		if err != nil {
+			return err
 		}
-		if routeErr != nil {
-			b.log.Error("handle worker result", "subject", msg.Subject(), "error", routeErr)
+		consumption, err := consumer.Consume(func(msg jetstream.Msg) {
+			b.handleMessage(consumerCtx, handler, route.version, msg)
+		})
+		if err != nil {
+			return err
 		}
-		if settle != nil {
-			b.log.Error("settle worker result", "error", settle)
-		}
-	})
-	return err
+		b.consumers = append(b.consumers, consumption)
+	}
+	return nil
 }
-func (b *Broker) route(ctx context.Context, handler EventHandler, data []byte) (err error) {
+func (b *Broker) handleMessage(consumerCtx context.Context, handler EventHandler, version int, msg jetstream.Msg) {
+	handleCtx, cancel := context.WithTimeout(consumerCtx, 30*time.Second)
+	defer cancel()
+	routeErr := b.route(handleCtx, handler, version, msg.Data())
+	var settle error
+	switch {
+	case errors.Is(routeErr, models.ErrInvalid):
+		settle = msg.Term()
+	case routeErr != nil:
+		settle = msg.NakWithDelay(2 * time.Second)
+	default:
+		if version == models.ContractV2 && os.Getenv("CP_TEST_DROP_ACK") == "true" {
+			if meta, err := msg.Metadata(); err == nil {
+				if meta.NumDelivered == 1 {
+					b.log.Info("test dropped result ACK", "sequence", meta.Sequence.Stream)
+					return
+				}
+				b.log.Info("test redelivered result", "sequence", meta.Sequence.Stream)
+			}
+		}
+		settle = msg.Ack()
+	}
+	if routeErr != nil {
+		b.log.Error("handle worker result", "subject", msg.Subject(), "error", routeErr)
+	}
+	if settle != nil {
+		b.log.Error("settle worker result", "error", settle)
+	}
+}
+func (b *Broker) route(ctx context.Context, handler EventHandler, version int, data []byte) (err error) {
 	defer func() {
 		if value := recover(); value != nil {
 			b.log.Error("event handler panic", "panic", value, "stack", string(debug.Stack()))
@@ -106,19 +137,25 @@ func (b *Broker) route(ctx context.Context, handler EventHandler, data []byte) (
 	if err := json.Unmarshal(data, &result); err != nil {
 		return fmt.Errorf("%w: malformed event JSON", models.ErrInvalid)
 	}
+	if result.ContractVersion != version {
+		return fmt.Errorf("%w: result contract_version differs from subject", models.ErrInvalid)
+	}
 	return handler.HandleResult(ctx, &result)
 }
 func (b *Broker) Stop(ctx context.Context) error {
-	if b.consumer == nil {
-		return nil
+	for _, consumer := range b.consumers {
+		consumer.Drain()
 	}
-	b.consumer.Drain()
-	select {
-	case <-b.consumer.Closed():
-		return nil
-	case <-ctx.Done():
-		b.consumer.Stop()
-		return ctx.Err()
+	for _, consumer := range b.consumers {
+		select {
+		case <-consumer.Closed():
+		case <-ctx.Done():
+			for _, pending := range b.consumers {
+				pending.Stop()
+			}
+			return ctx.Err()
+		}
 	}
+	return nil
 }
 func (b *Broker) Close() { b.nc.Close() }

@@ -75,6 +75,91 @@ func TestStartedRunMetadataIsImmutable(t *testing.T) {
 	}
 }
 
+func TestPreparedRevisionFencesAPlanAndConflictsAfterPinning(t *testing.T) {
+	s, _, _, publisher := fixture(t, 1)
+	s.cfg.ContractV2 = true
+	run := register(t, s)
+	claimed, err := s.claimPreparation(t.Context(), run.ID)
+	if err != nil || claimed == nil {
+		t.Fatalf("claim preparation: %v, %v", claimed, err)
+	}
+	input := CreateRunInput{
+		SnapshotID: run.SnapshotID, PreparedURI: "s3://curated/prepared.parquet",
+		SourceVersion: "version-1", SourceETag: `"etag-1"`,
+	}
+	prepared, err := s.Prepared(t.Context(), &input)
+	if err != nil || prepared.ID != run.ID || prepared.State != models.Waiting || prepared.SourceETag != "etag-1" {
+		t.Fatalf("prepared callback: %v, %v", prepared, err)
+	}
+	if err := s.savePreparedBatches(t.Context(), claimed, nil); err != nil {
+		t.Fatal(err)
+	}
+	s.Tick(t.Context())
+	if len(publisher.tasks) != 1 || publisher.tasks[0].SourceURI != input.PreparedURI {
+		t.Fatalf("superseded plan was used: %+v", publisher.tasks)
+	}
+	if duplicate, err := s.Prepared(t.Context(), &input); err != nil || duplicate.ID != run.ID {
+		t.Fatalf("repeat callback: %v, %v", duplicate, err)
+	}
+	input.SourceVersion = "another-version"
+	if _, err := s.Prepared(t.Context(), &input); !errors.Is(err, models.ErrConflict) {
+		t.Fatalf("conflicting callback: %v", err)
+	}
+}
+
+func TestPreregisteredRunWaitsForPublicationWithoutSpendingAttempts(t *testing.T) {
+	for _, mode := range []string{"resolved by callback", "known URI without callback"} {
+		t.Run(mode, func(t *testing.T) {
+			s, repo, store, publisher := fixture(t, 1)
+			s.cfg.MaxAttempts = 1
+			s.cfg.ContractV2 = true
+			input := CreateRunInput{SnapshotID: "ab12", ReportDate: "2026-11-16"}
+			uri := "s3://curated/prepared.parquet"
+			if mode == "known URI without callback" {
+				input.PreparedURI = uri
+				store.planErr = models.ErrPreparedNotFound
+			} else {
+				store.resolveErr = models.ErrPreparedNotFound
+			}
+			run, err := s.CreateRun(t.Context(), &input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 3 {
+				s.Tick(t.Context())
+			}
+			if pending := repo.data.Runs[run.ID]; pending.State != models.Waiting || pending.PlanningAttempts != 0 || pending.Error != "" {
+				t.Fatalf("waiting for publication spent the preparation budget: %+v", pending)
+			}
+			if mode == "resolved by callback" {
+				input.PreparedURI, input.SourceETag = uri, "etag-1"
+				if confirmed, err := s.Prepared(t.Context(), &input); err != nil || confirmed.ID != run.ID {
+					t.Fatalf("callback after preregistration: %v, %v", confirmed, err)
+				}
+			}
+			store.planErr = nil
+			s.Tick(t.Context())
+			if current := repo.data.Runs[run.ID]; current.State != models.Running || current.PlanningAttempts != 1 || len(publisher.tasks) != 1 {
+				t.Fatalf("published source did not resume preregistered run: %+v", current)
+			}
+		})
+	}
+}
+
+func TestPreparedNotificationStillRequiresPublishedInput(t *testing.T) {
+	s, repo, store, _ := fixture(t, 1)
+	s.cfg.MaxAttempts = 1
+	store.resolveErr = models.ErrPreparedNotFound
+	run, err := s.Prepared(t.Context(), &CreateRunInput{SnapshotID: "ab12"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Tick(t.Context())
+	if current := repo.data.Runs[run.ID]; current.State != models.Failed || current.PlanningAttempts != 1 || current.Error == "" {
+		t.Fatalf("missing published input did not consume an attempt: %+v", current)
+	}
+}
+
 func TestInvalidOptionalMetadataRejectedWithoutCreatingRun(t *testing.T) {
 	for _, in := range []CreateRunInput{
 		{SnapshotID: "ab12", ReportDate: "bad-date"},
@@ -97,5 +182,49 @@ func TestSnapshotOnlyCallbackPreservesExplicitRegistration(t *testing.T) {
 	run, err := s.Prepared(context.Background(), &CreateRunInput{SnapshotID: "ab12"})
 	if err != nil || run.PortfolioID != registered.PortfolioID || run.ReportDate != registered.ReportDate || len(run.DefaultedFields) != 0 {
 		t.Fatal("callback replaced registered parameters", run, err)
+	}
+}
+
+func TestV2DateMustBeExplicit(t *testing.T) {
+	s, _, _, pub := fixture(t, 1)
+	s.cfg.ContractV2 = true
+	in := CreateRunInput{SnapshotID: "undated"}
+	if _, err := s.CreateRun(t.Context(), &in); err != nil {
+		t.Fatal(err)
+	}
+	s.Tick(t.Context())
+	if len(pub.tasks) != 0 {
+		t.Fatal("scheduled without report date")
+	}
+	if _, err := s.Prepared(t.Context(), &in); !errors.Is(err, models.ErrInvalid) {
+		t.Fatalf("missing date: %v", err)
+	}
+	in.ReportDate = "2024-02-29"
+	if _, err := s.Prepared(t.Context(), &in); err != nil {
+		t.Fatal(err)
+	}
+	in.ReportDate = "2024-03-01"
+	if _, err := s.CreateRun(t.Context(), &in); !errors.Is(err, models.ErrConflict) {
+		t.Fatalf("conflicting registration: %v", err)
+	}
+	s.Tick(t.Context())
+	if len(pub.tasks) != 1 || pub.tasks[0].ReportDate != "2024-02-29" {
+		t.Fatalf("tasks: %+v", pub.tasks)
+	}
+}
+
+func TestEmptySnapshotIsTerminalWithoutInventingDate(t *testing.T) {
+	s, _, _, pub := fixture(t, 1)
+	s.cfg.ContractV2 = true
+	in := CreateRunInput{SnapshotID: "empty", PreparedURI: "s3://curated/empty.parquet", Empty: true}
+	for range 2 {
+		run, err := s.Prepared(t.Context(), &in)
+		if err != nil || run.State != models.Failed || run.ReportDate != "" {
+			t.Fatalf("empty snapshot: %+v %v", run, err)
+		}
+	}
+	s.Tick(t.Context())
+	if len(pub.tasks) != 0 {
+		t.Fatal("empty snapshot was scheduled")
 	}
 }

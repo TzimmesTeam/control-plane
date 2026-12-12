@@ -51,6 +51,12 @@ func (r *Repository) CheckSchema(ctx context.Context) error {
 	if !migrated {
 		return fmt.Errorf("apply migrations through 0003_single_cashflow_worker.sql before starting")
 	}
+	if _, err := r.db.ExecContext(ctx, `SELECT run_id,batch_id,task_id FROM cp_accepted_attempts LIMIT 0`); err != nil {
+		return fmt.Errorf("apply migrations/0004_accept_worker_attempt.sql before starting: %w", err)
+	}
+	if _, err := r.db.ExecContext(ctx, `SELECT processed_deals FROM cp_tasks LIMIT 0`); err != nil {
+		return fmt.Errorf("apply migrations/0005_task_progress.sql: %w", err)
+	}
 	return nil
 }
 func (r *Repository) q(ctx context.Context) querier {
@@ -108,9 +114,9 @@ func listJSON[T any](ctx context.Context, q querier, query string, args ...any) 
 	}
 	return result, rows.Err()
 }
-func (r *Repository) EnsureRun(ctx context.Context, id, snapshot string) error {
+func (r *Repository) EnsureRun(ctx context.Context, id, snapshot string, contractVersion int) error {
 	now := time.Now().UTC()
-	run := models.Run{ID: id, SnapshotID: snapshot, State: models.Waiting, CreatedAt: now, UpdatedAt: now}
+	run := models.Run{ID: id, SnapshotID: snapshot, State: models.Waiting, ContractVersion: contractVersion, CreatedAt: now, UpdatedAt: now}
 	body, err := json.Marshal(run)
 	if err != nil {
 		return err
@@ -153,7 +159,9 @@ func (r *Repository) SaveRun(ctx context.Context, run *models.Run) error {
 }
 func (r *Repository) ActiveRuns(ctx context.Context, limit int) ([]models.Run, error) {
 	return listJSON[models.Run](ctx, r.q(ctx), `SELECT body FROM cp_runs
- WHERE (body->>'state'='waiting' AND coalesce(body->>'portfolio_id','')<>'')
+ WHERE (body->>'state'='waiting' AND coalesce(body->>'portfolio_id','')<>''
+ AND (body->>'contract_version' IS DISTINCT FROM '2' OR body->>'prepared'='true'
+ OR (coalesce(body->>'report_dttm','')<>'' AND NOT coalesce(body->'defaulted_fields' ? 'report_dttm',false))))
  OR (body->>'state'='preparing' AND (body->>'planning_until')::timestamptz < now())
  ORDER BY updated_at,id LIMIT $1`, limit)
 }

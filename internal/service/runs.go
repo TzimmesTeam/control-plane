@@ -17,11 +17,14 @@ import (
 var snapshotPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 type CreateRunInput struct {
+	Empty         bool   `json:"empty_snapshot,omitempty"`
 	SnapshotID    string `json:"snapshot_id"`
 	PortfolioID   string `json:"portfolio_id,omitempty"`
 	ReportDate    string `json:"report_dttm,omitempty"`
 	CurvesURI     string `json:"curves_uri,omitempty"` // Legacy request field. Curves are fetched during preparation.
 	PreparedURI   string `json:"prepared_uri,omitempty"`
+	SourceVersion string `json:"source_version_id,omitempty"`
+	SourceETag    string `json:"source_etag,omitempty"`
 	EngineVersion string `json:"engine_version,omitempty"`
 }
 
@@ -73,20 +76,46 @@ func (s *Service) saveInput(ctx context.Context, in *CreateRunInput, ready bool)
 		return nil, err
 	}
 	id := runID(in.SnapshotID)
+	var version int
+	if s.cfg.ContractV2 {
+		version = models.ContractV2
+	}
 	var result *models.Run
 	err := s.repo.WithinTx(ctx, func(ctx context.Context) error {
-		if err := s.repo.EnsureRun(ctx, id, in.SnapshotID); err != nil {
+		if err := s.repo.EnsureRun(ctx, id, in.SnapshotID, version); err != nil {
 			return err
 		}
 		run, err := s.repo.LockRun(ctx, id)
 		if err != nil {
 			return err
 		}
+		previous := *run
 		if err := mergeRunInput(run, in); err != nil {
 			return err
 		}
+		if in.Empty && (!ready || in.PreparedURI == "") {
+			return fmt.Errorf("%w: empty_snapshot requires a prepared callback with URI", models.ErrInvalid)
+		}
+		if ready && !in.Empty && run.ContractVersion == models.ContractV2 && (run.ReportDate == "" || slices.Contains(run.DefaultedFields, "report_dttm")) {
+			return fmt.Errorf("%w: explicit report_dttm required for v2", models.ErrInvalid)
+		}
+		if run.State == models.Preparing &&
+			(run.PreparedURI != previous.PreparedURI || run.SourceETag != previous.SourceETag || run.SourceVersion != previous.SourceVersion) {
+			// A callback can supply missing source metadata after the scanner claims the run.
+			// Fence that plan before persisting the more precise input.
+			run.State = models.Waiting
+			run.PlanningToken = ""
+			run.PlanningUntil = time.Time{}
+			if run.PlanningAttempts > 0 {
+				run.PlanningAttempts--
+			}
+		}
 		if run.State != models.Waiting {
 			result = run
+			if ready && run.State == models.Preparing && !run.Ready {
+				run.Ready = true
+				return s.repo.SaveRun(ctx, run)
+			}
 			return nil
 		}
 		s.applyDefaults(run)
@@ -95,6 +124,10 @@ func (s *Service) saveInput(ctx context.Context, in *CreateRunInput, ready bool)
 		}
 		if ready {
 			run.Ready = true
+			if in.Empty {
+				run.State = models.Failed
+				run.Error = "prepared snapshot contains no accepted deals"
+			}
 		}
 		if err := s.repo.SaveRun(ctx, run); err != nil {
 			return err
@@ -107,23 +140,27 @@ func (s *Service) saveInput(ctx context.Context, in *CreateRunInput, ready bool)
 
 func mergeRunInput(run *models.Run, in *CreateRunInput) error {
 	fields := []struct {
-		name     string
-		provided string
-		current  *string
+		name        string
+		provided    string
+		current     *string
+		sourceField bool
 	}{
-		{"portfolio_id", in.PortfolioID, &run.PortfolioID},
-		{"report_dttm", in.ReportDate, &run.ReportDate},
-		{"prepared_uri", in.PreparedURI, &run.PreparedURI},
-		{"engine_version", in.EngineVersion, &run.EngineVersion},
+		{name: "portfolio_id", provided: in.PortfolioID, current: &run.PortfolioID},
+		{name: "report_dttm", provided: in.ReportDate, current: &run.ReportDate},
+		{name: "prepared_uri", provided: in.PreparedURI, current: &run.PreparedURI, sourceField: true},
+		{name: "source_version_id", provided: in.SourceVersion, current: &run.SourceVersion, sourceField: true},
+		{name: "source_etag", provided: strings.Trim(in.SourceETag, "\""), current: &run.SourceETag, sourceField: true},
+		{name: "engine_version", provided: in.EngineVersion, current: &run.EngineVersion},
 	}
 	for _, field := range fields {
 		if field.provided == "" {
 			continue
 		}
-		if *field.current != field.provided && (run.State != models.Waiting || *field.current != "" && !slices.Contains(run.DefaultedFields, field.name)) {
+		mutable := run.State == models.Waiting || run.State == models.Preparing && field.sourceField && *field.current == ""
+		if *field.current != field.provided && (!mutable || *field.current != "" && !slices.Contains(run.DefaultedFields, field.name)) {
 			return fmt.Errorf("%w: %s differs from saved value", models.ErrConflict, field.name)
 		}
-		if run.State == models.Waiting {
+		if mutable {
 			*field.current = field.provided
 			run.DefaultedFields = slices.DeleteFunc(run.DefaultedFields, func(name string) bool { return name == field.name })
 		}
@@ -132,11 +169,14 @@ func mergeRunInput(run *models.Run, in *CreateRunInput) error {
 }
 
 func (s *Service) applyDefaults(run *models.Run) {
+	if run.ContractVersion == models.ContractV2 && run.EngineVersion == "" {
+		run.EngineVersion = "v2.1"
+	}
 	if run.PortfolioID == "" {
 		run.PortfolioID = strings.ReplaceAll(s.cfg.DefaultPortfolioID, "{snapshot_id}", run.SnapshotID)
 		run.DefaultedFields = append(run.DefaultedFields, "portfolio_id")
 	}
-	if run.ReportDate == "" {
+	if run.ReportDate == "" && run.ContractVersion != models.ContractV2 {
 		run.ReportDate = s.cfg.DefaultReportDate
 		run.DefaultedFields = append(run.DefaultedFields, "report_dttm")
 	}

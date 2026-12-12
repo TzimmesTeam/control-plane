@@ -21,11 +21,13 @@ curves:
   base_url: "http://localhost:8090"
   path: "/api/v1/curves"
 run:
+  contract_v2: false
   default_portfolio_id: "{snapshot_id}"
   default_report_dttm: "1970-01-01"
   batch_size: 10000
   max_batches: 10000
   max_attempts: 3
+  queue_ttl: 30m
   lease_ttl: 10m
   scan_interval: 2s
   publish_timeout: 5s

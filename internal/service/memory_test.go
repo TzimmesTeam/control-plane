@@ -16,14 +16,17 @@ import (
 )
 
 type memoryState struct {
-	Runs    map[string]*models.Run
-	Batches map[string]*models.Batch
-	Tasks   map[string]*models.Delivery
+	Runs     map[string]*models.Run
+	Batches  map[string]*models.Batch
+	Tasks    map[string]*models.Delivery
+	Accepted map[string]string
 }
 type memoryRepo struct {
-	mu      sync.Mutex
-	data    memoryState
-	failAdd bool
+	mu            sync.Mutex
+	data          memoryState
+	failAdd       bool
+	failSaveBatch bool
+	completed     map[string]int
 }
 
 func clone[T any](in T) T {
@@ -33,7 +36,10 @@ func clone[T any](in T) T {
 	return out
 }
 func newMemory() *memoryRepo {
-	return &memoryRepo{data: memoryState{Runs: map[string]*models.Run{}, Batches: map[string]*models.Batch{}, Tasks: map[string]*models.Delivery{}}}
+	return &memoryRepo{
+		data:      memoryState{Runs: map[string]*models.Run{}, Batches: map[string]*models.Batch{}, Tasks: map[string]*models.Delivery{}, Accepted: map[string]string{}},
+		completed: map[string]int{},
+	}
 }
 func (r *memoryRepo) WithinTx(ctx context.Context, fn func(context.Context) error) error {
 	r.mu.Lock()
@@ -45,9 +51,9 @@ func (r *memoryRepo) WithinTx(ctx context.Context, fn func(context.Context) erro
 	}
 	return nil
 }
-func (r *memoryRepo) EnsureRun(ctx context.Context, id, snapshot string) error {
+func (r *memoryRepo) EnsureRun(ctx context.Context, id, snapshot string, contractVersion int) error {
 	if _, ok := r.data.Runs[id]; !ok {
-		r.data.Runs[id] = &models.Run{ID: id, SnapshotID: snapshot, State: models.Waiting}
+		r.data.Runs[id] = &models.Run{ID: id, SnapshotID: snapshot, State: models.Waiting, ContractVersion: contractVersion}
 	}
 	return nil
 }
@@ -76,6 +82,9 @@ func (r *memoryRepo) ActiveRuns(ctx context.Context, limit int) ([]models.Run, e
 	return out, nil
 }
 func (r *memoryRepo) SaveBatch(ctx context.Context, v *models.Batch) error {
+	if r.failSaveBatch {
+		return errors.New("batch save failed")
+	}
 	r.data.Batches[v.ID] = clone(v)
 	return nil
 }
@@ -120,11 +129,28 @@ func (r *memoryRepo) GetTask(ctx context.Context, id string) (*models.Delivery, 
 		return nil, models.ErrNotFound
 	}
 	v = clone(v)
+	v.Expired = !time.Now().Before(v.LeaseUntil)
 	return v, nil
+}
+func (r *memoryRepo) RecordProgress(ctx context.Context, id string, n int64, ttl time.Duration) error {
+	v := r.data.Tasks[id]
+	v.State = "sent"
+	v.LeaseUntil = time.Now().Add(ttl)
+	return nil
 }
 func (r *memoryRepo) FinishTask(ctx context.Context, id string) error {
 	v := r.data.Tasks[id]
 	v.State = "done"
+	return nil
+}
+func (r *memoryRepo) AcceptAttempt(ctx context.Context, batch *models.Batch) error {
+	if r.completed[batch.TaskID] != batch.DealCount {
+		return errors.New("missing marker for attempt")
+	}
+	if _, exists := r.data.Accepted[batch.ID]; exists {
+		return errors.New("accepted attempt already exists")
+	}
+	r.data.Accepted[batch.ID] = batch.TaskID
 	return nil
 }
 func (r *memoryRepo) ClaimTasks(ctx context.Context, limit int, lease time.Duration) ([]models.Task, error) {
@@ -173,36 +199,45 @@ func (r *memoryRepo) ExpiredTasks(ctx context.Context, limit int) ([]models.Task
 }
 
 type fakeStore struct {
-	count     int
-	planErr   error
-	plans     int
-	curvesErr error
-	curves    []byte
+	count      int
+	resolveErr error
+	planErr    error
+	plans      int
+	curvesErr  error
+	curves     []byte
 }
 
 func (f *fakeStore) Resolve(context.Context, string) (string, error) {
+	if f.resolveErr != nil {
+		return "", f.resolveErr
+	}
 	return "s3://curated/source=x/ingest_date=2026-11-16/snapshot_id=ab12/deals.parquet", nil
 }
-func (f *fakeStore) Plan(ctx context.Context, run *models.Run, size, max int) ([]models.Batch, string, string, error) {
+func (f *fakeStore) Plan(ctx context.Context, run *models.Run, size, max int) ([]models.Batch, models.ObjectRevision, error) {
 	f.plans++
 	if f.planErr != nil {
-		return nil, "", "", f.planErr
+		return nil, models.ObjectRevision{}, f.planErr
 	}
 	out := []models.Batch{}
 	for i := 0; i < f.count; i++ {
 		out = append(out, models.Batch{ID: uuid.NewSHA1(uuid.NameSpaceURL, []byte(run.ID+string(rune(i)))).String(), RunID: run.ID, Seq: i + 1, DealCount: 2, IDsURI: "s3://artifacts/ids.parquet"})
+		if run.ContractVersion == models.ContractV2 {
+			out[i].IDsURI = ""
+			out[i].FirstRowGroup = &i
+			out[i].RowGroupCount = 1
+		}
 	}
-	return out, "version-1", "etag-1", nil
+	return out, models.ObjectRevision{VersionID: "version-1", ETag: "etag-1", Size: 100}, nil
 }
 
 const testCurvesURI = "s3://curated/curve_snapshots/test/curves.parquet"
 
-func (f *fakeStore) SaveCurves(_ context.Context, _ *models.Run, data []byte) (string, error) {
+func (f *fakeStore) SaveCurves(_ context.Context, _ *models.Run, data []byte) (string, models.ObjectRevision, error) {
 	if f.curvesErr != nil {
-		return "", f.curvesErr
+		return "", models.ObjectRevision{}, f.curvesErr
 	}
 	f.curves = data
-	return testCurvesURI, nil
+	return testCurvesURI, models.ObjectRevision{ETag: "curves-etag-1"}, nil
 }
 
 type fakeCurveSource struct {
@@ -239,7 +274,7 @@ func fixture(t *testing.T, count int) (*Service, *memoryRepo, *fakeStore, *fakeP
 	pub := &fakePublisher{}
 	svc, err := NewService(slog.New(slog.NewTextHandler(io.Discard, nil)), repo, store, &fakeCurveSource{}, pub, &Settings{
 		BatchSize: 2, MaxBatches: 100, MaxAttempts: 3, ScanInterval: time.Second,
-		LeaseTTL: time.Minute, PublishTimeout: time.Second, TaskSubject: "calc.cashflow.tasks",
+		LeaseTTL: time.Minute, PublishTimeout: time.Second, TaskSubject: "calc.cashflow.tasks", TaskSubjectV2: "calc.cashflow.v2.tasks",
 	})
 	if err != nil {
 		t.Fatal(err)

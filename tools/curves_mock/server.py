@@ -4,10 +4,6 @@ from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
-
 # BCBS 368 time-bucket midpoints in years.
 TENORS = (
     0.0028, 0.0417, 0.1667, 0.375, 0.625, 0.875, 1.25, 1.75, 2.5, 3.5,
@@ -25,6 +21,9 @@ SCENARIO_RATES = {
 
 
 def build_parquet():
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
     schema = pa.schema([
         pa.field("bucket_id", pa.int32(), nullable=False),
         pa.field("tenor_years", pa.float32(), nullable=False),

@@ -74,13 +74,15 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 		}
 	}()
 	svc, err := service.NewService(log, repo, store, curveClient, messaging, &service.Settings{
-		BatchSize:          cfg.Run.BatchSize,
-		MaxBatches:         cfg.Run.MaxBatches,
-		MaxAttempts:        cfg.Run.MaxAttempts,
-		LeaseTTL:           cfg.Run.LeaseTTL,
+		BatchSize:   cfg.Run.BatchSize,
+		MaxBatches:  cfg.Run.MaxBatches,
+		MaxAttempts: cfg.Run.MaxAttempts,
+		LeaseTTL:    cfg.Run.LeaseTTL, QueueTTL: cfg.Run.QueueTTL,
 		ScanInterval:       cfg.Run.ScanInterval,
 		PublishTimeout:     cfg.Run.PublishTimeout,
 		TaskSubject:        cfg.NATS.Prefix + ".cashflow.tasks",
+		TaskSubjectV2:      cfg.NATS.Prefix + ".cashflow.v2.tasks",
+		ContractV2:         cfg.Run.ContractV2,
 		DefaultPortfolioID: cfg.Run.DefaultPortfolioID,
 		DefaultReportDate:  cfg.Run.DefaultReportDate,
 	})

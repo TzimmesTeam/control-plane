@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
+	"strings"
 
 	"github.com/google/uuid"
 
@@ -16,8 +16,21 @@ func (s *Service) HandleResult(ctx context.Context, event *events.Result) error 
 	if _, err := uuid.Parse(event.TaskID); err != nil {
 		return fmt.Errorf("%w: invalid task_id", models.ErrInvalid)
 	}
+	if event.Status == "progress" {
+		if event.ContractVersion != models.ContractV2 || event.Processed == nil || *event.Processed < 0 {
+			return fmt.Errorf("%w: invalid task progress", models.ErrInvalid)
+		}
+		return s.transition(ctx, event, false)
+	}
 	if event.Status != "success" && event.Status != "error" {
 		return fmt.Errorf("%w: status must be success or error", models.ErrInvalid)
+	}
+	if event.ContractVersion != 0 && event.ContractVersion != models.ContractV2 {
+		return fmt.Errorf("%w: unsupported result contract_version", models.ErrInvalid)
+	}
+	if event.ContractVersion == models.ContractV2 && event.Status == "error" &&
+		(strings.TrimSpace(event.ErrorCode) == "" || strings.TrimSpace(event.Error) == "") {
+		return fmt.Errorf("%w: v2 error requires error_code and error", models.ErrInvalid)
 	}
 	if event.Status == "success" && len(event.OutputLinks) != 0 {
 		return fmt.Errorf("%w: success must confirm a database write without output_links", models.ErrInvalid)
@@ -47,8 +60,17 @@ func (s *Service) transition(ctx context.Context, event *events.Result, expired 
 		if run.State != models.Running || delivery.State == "done" {
 			return nil
 		}
-		if expired && (delivery.State != "sent" || time.Now().Before(delivery.LeaseUntil)) {
+		if expired && (delivery.State != "sent" || !delivery.Expired) {
 			return nil
+		}
+		if !expired && event.ContractVersion != delivery.Task.ContractVersion {
+			return fmt.Errorf("%w: result contract_version differs from task", models.ErrInvalid)
+		}
+		if event.Status == "progress" {
+			if *event.Processed > int64(delivery.Task.DealCount) {
+				return fmt.Errorf("%w: progress exceeds task size", models.ErrInvalid)
+			}
+			return s.repo.RecordProgress(ctx, event.TaskID, *event.Processed, 2*s.cfg.LeaseTTL)
 		}
 		return s.finishCurrentTask(ctx, run, &delivery.Task, event)
 	})
@@ -65,6 +87,11 @@ func (s *Service) finishCurrentTask(ctx context.Context, run *models.Run, task *
 	if batch.TaskID != task.ID || batch.Stage != task.Stage {
 		return nil
 	}
+	if (task.ContractVersion == models.ContractV2 || event.DatabaseResult) && event.Status == "success" {
+		if err := s.repo.AcceptAttempt(ctx, batch); err != nil {
+			return err
+		}
+	}
 	if err := s.repo.FinishTask(ctx, task.ID); err != nil {
 		return err
 	}
@@ -73,7 +100,7 @@ func (s *Service) finishCurrentTask(ctx context.Context, run *models.Run, task *
 
 func (s *Service) applyResult(ctx context.Context, run *models.Run, batch *models.Batch, task *models.Task, event *events.Result) error {
 	if event.Status == "error" {
-		return s.retry(ctx, run, batch, task, event.Error)
+		return s.retry(ctx, run, batch, task, event.Error, event.ErrorCode)
 	}
 	batch.Error = ""
 	batch.Stage = models.Done
@@ -93,11 +120,11 @@ func (s *Service) applyResult(ctx context.Context, run *models.Run, batch *model
 	return nil
 }
 
-func (s *Service) retry(ctx context.Context, run *models.Run, batch *models.Batch, task *models.Task, reason string) error {
+func (s *Service) retry(ctx context.Context, run *models.Run, batch *models.Batch, task *models.Task, reason, code string) error {
 	if reason == "" {
 		reason = "worker reported error"
 	}
-	if task.Attempt >= s.cfg.MaxAttempts {
+	if task.Attempt >= s.cfg.MaxAttempts || code == "invalid_input" || code == "deal_too_large" {
 		run.State = models.Failed
 		run.Error = fmt.Sprintf("%s task %s failed after %d attempts: %s", task.Stage, task.ID, task.Attempt, reason)
 		batch.Stage = models.Stage(models.Failed)

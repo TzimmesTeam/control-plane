@@ -71,25 +71,34 @@ func (c *Client) Resolve(ctx context.Context, snapshot string) (string, error) {
 		key = obj.Key
 	}
 	if key == "" {
-		return "", fmt.Errorf("prepared object for snapshot %s not found", snapshot)
+		return "", fmt.Errorf("%w for snapshot %s", models.ErrPreparedNotFound, snapshot)
 	}
 	return URI(c.cfg.CuratedBucket, key), nil
 }
 func (c *Client) put(ctx context.Context, uri string, data []byte, contentType string) error {
-	bucket, key, err := ParseURI(uri)
-	if err != nil {
-		return err
-	}
-	_, err = c.mc.PutObject(ctx, bucket, key, bytes.NewReader(data), int64(len(data)), minio.PutObjectOptions{ContentType: contentType})
+	_, err := c.upload(ctx, uri, data, contentType)
 	return err
 }
 
-func (c *Client) SaveCurves(ctx context.Context, run *models.Run, data []byte) (string, error) {
-	uri := URI(c.cfg.CuratedBucket, fmt.Sprintf("curve_snapshots/run_id=%s/plan=%s/curves.parquet", run.ID, run.PlanningToken))
-	if err := c.put(ctx, uri, data, "application/vnd.apache.parquet"); err != nil {
-		return "", err
+func (c *Client) upload(ctx context.Context, uri string, data []byte, contentType string) (minio.UploadInfo, error) {
+	bucket, key, err := ParseURI(uri)
+	if err != nil {
+		return minio.UploadInfo{}, err
 	}
-	return uri, nil
+	return c.mc.PutObject(ctx, bucket, key, bytes.NewReader(data), int64(len(data)), minio.PutObjectOptions{ContentType: contentType})
+}
+
+func (c *Client) SaveCurves(ctx context.Context, run *models.Run, data []byte) (string, models.ObjectRevision, error) {
+	uri := URI(c.cfg.CuratedBucket, fmt.Sprintf("curve_snapshots/run_id=%s/plan=%s/curves.parquet", run.ID, run.PlanningToken))
+	info, err := c.upload(ctx, uri, data, "application/vnd.apache.parquet")
+	if err != nil {
+		return "", models.ObjectRevision{}, err
+	}
+	revision := models.ObjectRevision{VersionID: info.VersionID, ETag: strings.Trim(info.ETag, "\"")}
+	if run.ContractVersion == models.ContractV2 && !hasObjectIdentity(revision) {
+		return "", models.ObjectRevision{}, errors.New("S3 did not identify the uploaded curves revision")
+	}
+	return uri, revision, nil
 }
 
 type dealRef struct {
@@ -99,26 +108,57 @@ type idRow struct {
 	ID int64 `parquet:"deal_id"`
 }
 
-func (c *Client) Plan(ctx context.Context, run *models.Run, batchSize, maxBatches int) (batches []models.Batch, version, etag string, err error) {
+func (c *Client) Plan(ctx context.Context, run *models.Run, batchSize, maxBatches int) ([]models.Batch, models.ObjectRevision, error) {
 	bucket, key, err := ParseURI(run.PreparedURI)
 	if err != nil {
-		return nil, "", "", err
+		return nil, models.ObjectRevision{}, err
 	}
-	info, err := c.mc.StatObject(ctx, bucket, key, minio.StatObjectOptions{})
+	info, err := c.mc.StatObject(ctx, bucket, key, minio.StatObjectOptions{VersionID: run.SourceVersion})
 	if err != nil {
-		return nil, "", "", err
+		switch minio.ToErrorResponse(err).Code {
+		case "NoSuchKey", "NoSuchVersion":
+			if run.SourceVersion != "" {
+				return nil, models.ObjectRevision{}, fmt.Errorf("%w: source_version_id does not identify a stored object", models.ErrConflict)
+			}
+			return nil, models.ObjectRevision{}, fmt.Errorf("%w: %s", models.ErrPreparedNotFound, run.PreparedURI)
+		}
+		return nil, models.ObjectRevision{}, fmt.Errorf("stat prepared object: %w", err)
 	}
-	options := minio.GetObjectOptions{VersionID: info.VersionID}
-	if matchErr := options.SetMatchETag(info.ETag); matchErr != nil {
-		return nil, "", "", matchErr
+	revision := models.ObjectRevision{VersionID: info.VersionID, ETag: info.ETag, Size: info.Size}
+	if run.SourceVersion != "" && run.SourceVersion != revision.VersionID {
+		return nil, models.ObjectRevision{}, fmt.Errorf("%w: source_version_id differs from stored object", models.ErrConflict)
+	}
+	if run.SourceETag != "" && run.SourceETag != revision.ETag {
+		return nil, models.ObjectRevision{}, fmt.Errorf("%w: source_etag differs from stored object", models.ErrConflict)
+	}
+	if !hasObjectIdentity(revision) {
+		return nil, models.ObjectRevision{}, errors.New("S3 did not identify the prepared object revision")
+	}
+	if run.ContractVersion == models.ContractV2 {
+		reader := &pinnedReader{
+			ctx: ctx, core: minio.Core{Client: c.mc}, bucket: bucket, key: key, revision: revision,
+		}
+		batches, err := planRowGroups(ctx, run.ID, reader, revision.Size, batchSize, maxBatches)
+		return batches, revision, err
+	}
+
+	options := minio.GetObjectOptions{VersionID: revision.VersionID}
+	if revision.ETag != "" {
+		if err := options.SetMatchETag(revision.ETag); err != nil {
+			return nil, models.ObjectRevision{}, err
+		}
 	}
 	object, err := c.mc.GetObject(ctx, bucket, key, options)
 	if err != nil {
-		return nil, "", "", err
+		return nil, models.ObjectRevision{}, err
 	}
 	defer func() { _ = object.Close() }()
-	batches, err = planReader(ctx, run, object, info.Size, batchSize, maxBatches, c.cfg.ArtifactsBucket, c.put)
-	return batches, info.VersionID, info.ETag, err
+	batches, err := planReader(ctx, run, object, revision.Size, batchSize, maxBatches, c.cfg.ArtifactsBucket, c.put)
+	return batches, revision, err
+}
+
+func hasObjectIdentity(revision models.ObjectRevision) bool {
+	return revision.ETag != "" || (revision.VersionID != "" && revision.VersionID != "null")
 }
 func planReader(ctx context.Context, run *models.Run, input io.ReaderAt, size int64, batchSize, maxBatches int, artifactsBucket string, put func(context.Context, string, []byte, string) error) (batches []models.Batch, err error) {
 	defer func() {
@@ -165,7 +205,7 @@ func planReader(ctx context.Context, run *models.Run, input io.ReaderAt, size in
 }
 
 func writeBatchIDs(ctx context.Context, run *models.Run, rows []dealRef, seq int, artifactsBucket string, put func(context.Context, string, []byte, string) error) (models.Batch, error) {
-	id := uuid.NewSHA1(uuid.NameSpaceURL, []byte(fmt.Sprintf("%s/batch/%d", run.ID, seq))).String()
+	id := batchID(run.ID, seq)
 	uri := URI(artifactsBucket, fmt.Sprintf("runs/%s/plans/%s/batches/seq=%d/ids.parquet", run.ID, run.PlanningToken, seq))
 	data, err := encodeIDs(rows)
 	if err != nil {
@@ -175,6 +215,10 @@ func writeBatchIDs(ctx context.Context, run *models.Run, rows []dealRef, seq int
 		return models.Batch{}, err
 	}
 	return models.Batch{ID: id, RunID: run.ID, Seq: seq, DealCount: len(rows), IDsURI: uri}, nil
+}
+
+func batchID(runID string, seq int) string {
+	return uuid.NewSHA1(uuid.NameSpaceURL, []byte(fmt.Sprintf("%s/batch/%d", runID, seq))).String()
 }
 
 func ioReadBatch(reader *parquet.GenericReader[dealRef], rows []dealRef) (int, error) {
