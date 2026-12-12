@@ -10,8 +10,9 @@ import (
 )
 
 type Config struct {
-	HTTP     HTTP `yaml:"http"`
-	Database struct {
+	GRPCAddress string `yaml:"grpc_address" env:"GRPC_ADDRESS" env-default:"127.0.0.1:9090"`
+	HTTP        HTTP   `yaml:"http"`
+	Database    struct {
 		DSN string `yaml:"dsn" env:"DB_DSN" env-default:"postgres://postgres:postgres@localhost:5432/control_plane?sslmode=disable"`
 	} `yaml:"database"`
 	NATS struct {

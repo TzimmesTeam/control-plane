@@ -165,3 +165,32 @@ Control Plane подтверждает обработку события пос�
 SQL хранится в `infrastructure/migrations/control-plane`. Для тестов с PostgreSQL и локального Compose по умолчанию нужен соседний каталог `../infrastructure`. Другой абсолютный путь к SQL задаётся через `CP_MIGRATIONS_DIR`. CI получает только этот каталог из `<owner>/infrastructure`. Имя репозитория можно изменить переменной `INFRA_REPOSITORY`, для приватного репозитория требуется секрет `ZIMMES_REPO_READ_TOKEN`.
 
 Перед запуском примените миграции Control Plane до `0005_task_progress.sql`. Перед включением v2 примените миграцию воркера к той же PostgreSQL и выдайте Control Plane доступ на чтение `worker_results.completed_attempts`. Потребители читают представления после `results_ready=true`.
+
+## Уведомления о готовности снимка по gRPC
+
+Источник контракта — [snapshot.proto](api/zimmes/snapshots/v1/snapshot.proto).
+Метод `zimmes.snapshots.v1.SnapshotService/NotifyPrepared` возвращает
+`run_id` после сохранения уведомления. Повтор с тем же снимком и метаданными
+идемпотентен. Невалидный запрос возвращает `InvalidArgument`, конфликт
+с сохранёнными данными — `FailedPrecondition`. Обработчики HTTP и gRPC
+используют один метод `Service.Prepared`.
+
+По умолчанию сервер слушает `127.0.0.1:9090`. Переменная `GRPC_ADDRESS`
+задаёт адрес привязки. Соединение без TLS и аутентификации предназначено
+только для доверенной сети. Обновляйте сервер до переключения клиента.
+
+Для генерации положите репозитории control-plane и data-prep рядом.
+Установите protoc 29.3 и добавьте каталог Go-бинарников в PATH.
+
+```sh
+go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
+go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
+./api/generate.sh
+git diff --exit-code -- internal/snapshotv1
+git -C ../data-prep diff --exit-code -- internal/snapshotv1
+```
+
+Сгенерированные файлы хранятся в обоих репозиториях для независимой
+сборки. При изменении схемы обновите оба комплекта. Для новых полей
+используйте новые номера, удалённые номера и имена помещайте в `reserved`.
+Для несовместимых изменений создайте отдельный пакет v2.

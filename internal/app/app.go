@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"sync"
 	"time"
+
+	"google.golang.org/grpc"
 
 	httpapp "github.com/TzimmesTeam/control-plane/internal/app/http"
 	broker "github.com/TzimmesTeam/control-plane/internal/brokers/nats"
@@ -15,10 +18,13 @@ import (
 	"github.com/TzimmesTeam/control-plane/internal/http/runs"
 	"github.com/TzimmesTeam/control-plane/internal/repository/postgres"
 	"github.com/TzimmesTeam/control-plane/internal/service"
+	"github.com/TzimmesTeam/control-plane/internal/snapshotgrpc"
 	"github.com/TzimmesTeam/control-plane/internal/storage/s3"
 )
 
 type App struct {
+	rpc      *grpc.Server
+	address  string
 	http     *httpapp.App
 	repo     *postgres.Repository
 	broker   *broker.Broker
@@ -91,12 +97,18 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 	}
 	server := httpapp.New(log, cfg.HTTP, runs.NewHandler(log, svc), map[string]httpapp.ReadinessCheck{"postgres": repo.Ping, "nats": messaging.Ping})
 	success = true
-	return &App{http: server, repo: repo, broker: messaging, service: svc, shutdown: cfg.HTTP.ShutdownTimeout, stop: make(chan struct{}), stopped: make(chan struct{})}, nil
+	return &App{rpc: snapshotgrpc.New(svc, log), address: cfg.GRPCAddress, http: server, repo: repo, broker: messaging, service: svc, shutdown: cfg.HTTP.ShutdownTimeout, stop: make(chan struct{}), stopped: make(chan struct{})}, nil
 }
 func (a *App) Run(ctx context.Context) (runErr error) {
 	defer close(a.stopped)
 	defer func() { runErr = errors.Join(runErr, a.repo.Close()) }()
 	defer a.broker.Close()
+	var lc net.ListenConfig
+	listener, err := lc.Listen(ctx, "tcp", a.address)
+	if err != nil {
+		return fmt.Errorf("gRPC listen: %w", err)
+	}
+	defer func() { _ = listener.Close() }()
 	bg, cancel := context.WithCancel(ctx)
 	defer cancel()
 	consumerCtx, cancelConsumers := context.WithCancel(context.WithoutCancel(ctx))
@@ -115,23 +127,34 @@ func (a *App) Run(ctx context.Context) (runErr error) {
 	}()
 	serverErr := make(chan error, 1)
 	go func() { serverErr <- a.http.Run() }()
+	rpcErr := make(chan error, 1)
+	go func() { rpcErr <- a.rpc.Serve(listener) }()
 	var result error
 	select {
 	case <-ctx.Done():
 	case <-a.stop:
 	case result = <-serverErr:
+	case result = <-rpcErr:
 	}
 	shutdownCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), a.shutdown)
 	defer stop()
 	cancel()
 	httpStopped := make(chan error, 1)
 	go func() { httpStopped <- a.http.Stop(shutdownCtx) }()
+	drained := make(chan struct{})
+	go func() { a.rpc.GracefulStop(); close(drained) }()
+	select {
+	case <-drained:
+	case <-shutdownCtx.Done():
+		a.rpc.Stop()
+		<-drained
+	}
 	brokerErr := a.broker.Stop(shutdownCtx)
 	cancelConsumers()
 	httpErr := <-httpStopped
 	wg.Wait()
 	if result != nil {
-		result = fmt.Errorf("HTTP server: %w", result)
+		result = fmt.Errorf("serve: %w", result)
 	}
 	return errors.Join(result, httpErr, brokerErr)
 }
