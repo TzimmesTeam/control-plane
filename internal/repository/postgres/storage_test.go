@@ -20,7 +20,7 @@ import (
 func integrationRepo(t *testing.T) *Repository {
 	t.Helper()
 	repo := openIntegrationRepo(t)
-	applyMigrations(t, repo, "0001_simple_state_machine.sql", "0002_finish_on_pv.sql", "0003_single_cashflow_worker.sql")
+	applyMigrations(t, repo, "0001_simple_state_machine.sql", "0002_finish_on_pv.sql", "0003_single_cashflow_worker.sql", "0004_accept_worker_attempt.sql", "0005_task_progress.sql")
 	if schemaErr := repo.CheckSchema(t.Context()); schemaErr != nil {
 		t.Fatal(schemaErr)
 	}
@@ -77,7 +77,11 @@ func openIntegrationRepo(t *testing.T) *Repository {
 
 func applyMigrations(t *testing.T, repo *Repository, files ...string) {
 	t.Helper()
-	root, err := os.OpenRoot("../../../migrations")
+	dir := os.Getenv("CP_MIGRATIONS_DIR")
+	if dir == "" {
+		dir = "../../../../infrastructure/migrations/control-plane"
+	}
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +95,7 @@ func applyMigrations(t *testing.T, repo *Repository, files ...string) {
 		if readErr != nil {
 			t.Fatal(readErr)
 		}
-		if _, execErr := repo.db.ExecContext(t.Context(), string(migration)); execErr != nil {
+		if _, execErr := repo.db.ExecContext(t.Context(), string(migration)); execErr != nil { // #nosec G701 -- SQL comes from trusted infrastructure migrations in the test fixture.
 			t.Fatal(execErr)
 		}
 	}
@@ -119,7 +123,7 @@ func TestPostgresSingleWorkerMigration(t *testing.T) {
 		}
 	}
 
-	applyMigrations(t, repo, "0003_single_cashflow_worker.sql")
+	applyMigrations(t, repo, "0003_single_cashflow_worker.sql", "0004_accept_worker_attempt.sql", "0005_task_progress.sql")
 	if err := repo.CheckSchema(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -174,6 +178,39 @@ func TestPostgresStateAndOutbox(t *testing.T) {
 	testBatchProgress(t, ctx, r, runID, taskID)
 }
 
+func TestProgressCannotRenewLostSibling(t *testing.T) {
+	r := integrationRepo(t)
+	ctx := t.Context()
+	runID, active, lost := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	if err := r.EnsureRun(ctx, runID, runID); err != nil {
+		t.Fatal(err)
+	}
+	run, getErr := r.GetRun(ctx, runID)
+	if getErr != nil {
+		t.Fatal(getErr)
+	}
+	run.State, run.CurvesURI = models.Running, "s3://curves/test"
+	if err := r.SaveRun(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{active, lost} {
+		if err := r.AddTask(ctx, &models.Task{ID: id, RunID: runID}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := r.db.ExecContext(ctx, `UPDATE cp_tasks SET state='sent',lease_until=now()-interval '1 second',processed_deals=0`); err != nil {
+		t.Fatal(err)
+	}
+	for id, n := range map[string]int64{active: 1, lost: 0} {
+		if err := r.RecordProgress(ctx, id, n, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expired, err := r.ExpiredTasks(ctx, 10)
+	if err != nil || len(expired) != 1 || expired[0].ID != lost {
+		t.Fatalf("expired: %+v %v", expired, err)
+	}
+}
 func TestPostgresRunLookupAndMissingUpdate(t *testing.T) {
 	r := integrationRepo(t)
 	ctx := t.Context()
@@ -213,9 +250,64 @@ func TestPostgresListsRequestedRunBeforePreparedNotification(t *testing.T) {
 	if saveErr := repo.SaveRun(ctx, run); saveErr != nil {
 		t.Fatal(saveErr)
 	}
+	if pending, pendingErr := repo.ActiveRuns(ctx, 10); pendingErr != nil || len(pending) != 0 {
+		t.Fatal("undated registration must wait", pending, pendingErr)
+	}
+	run.ReportDate = "2026-11-16"
+	if saveErr := repo.SaveRun(ctx, run); saveErr != nil {
+		t.Fatal(saveErr)
+	}
 	active, err := repo.ActiveRuns(ctx, 10)
 	if err != nil || len(active) != 1 || active[0].ID != id || active[0].Ready {
 		t.Fatal("expected to pick up the request before a prepared notification", active, err)
+	}
+}
+
+func TestPostgresAcceptedAttemptRollsBackWithBatch(t *testing.T) {
+	r := integrationRepo(t)
+	ctx := t.Context()
+	batch := &models.Batch{
+		RunID: uuid.NewString(), ID: uuid.NewString(), TaskID: uuid.NewString(), Seq: 1,
+		DealCount: 2, Stage: models.Cashflow,
+	}
+	if err := r.EnsureRun(ctx, batch.RunID, "acceptance"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.SaveBatch(ctx, batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.AddTask(ctx, &models.Task{ID: batch.TaskID, RunID: batch.RunID, BatchID: batch.ID}); err != nil {
+		t.Fatal(err)
+	}
+	rollback := errors.New("roll back acceptance")
+	err := r.WithinTx(ctx, func(ctx context.Context) error {
+		if _, err := r.LockRun(ctx, batch.RunID); err != nil {
+			return err
+		}
+		if err := acceptTestAttempt(ctx, r, batch); err != nil {
+			return err
+		}
+		finished := *batch
+		finished.Stage = models.Done
+		if err := r.SaveBatch(ctx, &finished); err != nil {
+			return err
+		}
+		var accepted string
+		readErr := r.q(ctx).QueryRowContext(ctx, `SELECT task_id FROM cp_accepted_attempts WHERE run_id=$1 AND batch_id=$2`, batch.RunID, batch.ID).Scan(&accepted)
+		if readErr != nil || accepted != batch.TaskID {
+			t.Fatalf("read accepted pointer inside transaction: %s, %v", accepted, readErr)
+		}
+		return rollback
+	})
+	if !errors.Is(err, rollback) {
+		t.Fatal(err)
+	}
+	var count int
+	if err := r.db.QueryRowContext(ctx, `SELECT count(*) FROM cp_accepted_attempts`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("pointer survived rollback: %d, %v", count, err)
+	}
+	if current, err := r.GetBatch(ctx, batch.RunID, batch.ID); err != nil || current.Stage != models.Cashflow {
+		t.Fatalf("batch update survived rollback: %v, %v", current, err)
 	}
 }
 
@@ -318,4 +410,30 @@ func testBatchProgress(t *testing.T, ctx context.Context, r *Repository, runID, 
 	if err != nil || len(batches) != 1 {
 		t.Fatal(batches, err)
 	}
+}
+
+func acceptTestAttempt(ctx context.Context, r *Repository, batch *models.Batch) error {
+	// If there is no worker migration in the test database, this transaction
+	// supplies the compatible marker table and rolls it back on exit.
+	_, schemaErr := r.q(ctx).ExecContext(ctx, `
+CREATE SCHEMA IF NOT EXISTS worker_results;
+CREATE TABLE IF NOT EXISTS worker_results.completed_attempts (
+	run_id UUID NOT NULL, batch_id UUID NOT NULL, task_id UUID NOT NULL,
+	deal_count BIGINT NOT NULL, cashflow_count BIGINT NOT NULL, pv_count BIGINT NOT NULL
+)`)
+	if schemaErr != nil {
+		return schemaErr
+	}
+	if err := r.AcceptAttempt(ctx, batch); err == nil {
+		return errors.New("accepted attempt without a completion marker")
+	}
+	_, insertErr := r.q(ctx).ExecContext(ctx, `INSERT INTO worker_results.completed_attempts
+ (run_id,batch_id,task_id,deal_count,cashflow_count,pv_count) VALUES($1,$2,$3,2,2,14)`, batch.RunID, batch.ID, batch.TaskID)
+	if insertErr != nil {
+		return insertErr
+	}
+	if err := r.AcceptAttempt(ctx, batch); err != nil {
+		return err
+	}
+	return nil
 }

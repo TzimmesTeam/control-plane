@@ -14,8 +14,26 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: integration
+        ports:
+          - 5432:5432
+        options: --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s --health-retries 15
+    env:
+      TEST_POSTGRES_DSN: postgres://postgres:integration@localhost:5432/postgres?sslmode=disable
     steps:
       - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.INFRA_REPOSITORY || format('{0}/infrastructure', github.repository_owner) }}
+          ref: bf8e02eae09f627ab086c37245255718bd45a036
+          token: ${{ secrets.ZIMMES_REPO_READ_TOKEN || github.token }}
+          path: deps/infra
+          sparse-checkout: migrations/control-plane
+          persist-credentials: false
       - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
@@ -25,6 +43,8 @@ jobs:
             go.sum
             .github/workflows/test.yml
       - name: Tests with race detector
+        env:
+          CP_MIGRATIONS_DIR: ${{ github.workspace }}/deps/infra/migrations/control-plane
         run: |
           packages=$(go list -mod=readonly -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./...)
           if [[ -z "${packages//[[:space:]]/}" ]]; then

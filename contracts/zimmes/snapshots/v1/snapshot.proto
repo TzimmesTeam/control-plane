@@ -1,0 +1,23 @@
+syntax = "proto3";
+
+package zimmes.snapshots.v1;
+
+option go_package = "github.com/TzimmesTeam/control-plane/internal/snapshotv1";
+
+// Replaying identical metadata for the same snapshot returns the same run.
+service SnapshotService {
+  rpc NotifyPrepared(NotifyPreparedRequest) returns (NotifyPreparedResponse);
+}
+
+message NotifyPreparedRequest {
+  string snapshot_id = 1;
+  string prepared_uri = 2; // S3 object URI
+  string report_dttm = 3; // YYYY-MM-DD, required for nonempty v2 snapshots
+  string source_version_id = 4;
+  string source_etag = 5;
+  bool empty_snapshot = 6; // No deals accepted. Persist a failed run.
+}
+
+message NotifyPreparedResponse {
+  string run_id = 1;
+}

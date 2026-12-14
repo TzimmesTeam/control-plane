@@ -10,8 +10,9 @@ import (
 )
 
 type Config struct {
-	HTTP     HTTP `yaml:"http"`
-	Database struct {
+	GRPCAddress string `yaml:"grpc_address" env:"GRPC_ADDRESS" env-default:"127.0.0.1:9090"`
+	HTTP        HTTP   `yaml:"http"`
+	Database    struct {
 		DSN string `yaml:"dsn" env:"DB_DSN" env-default:"postgres://postgres:postgres@localhost:5432/control_plane?sslmode=disable"`
 	} `yaml:"database"`
 	NATS struct {
@@ -20,15 +21,14 @@ type Config struct {
 		Prefix string `yaml:"prefix" env:"NATS_PREFIX" env-default:"calc"`
 	} `yaml:"nats"`
 	S3 struct {
-		Endpoint        string `yaml:"endpoint" env:"S3_ENDPOINT" env-default:"localhost:9000"`
-		Region          string `yaml:"region" env:"S3_REGION" env-default:"us-east-1"`
-		AccessKey       string `yaml:"access_key" env:"S3_ACCESS_KEY" env-default:"minioadmin"`
-		SecretKey       string `yaml:"secret_key" env:"S3_SECRET_KEY" env-default:"minioadmin"`
-		UseSSL          bool   `yaml:"use_ssl" env:"S3_USE_SSL" env-default:"false"`
-		CuratedBucket   string `yaml:"curated_bucket" env:"S3_CURATED_BUCKET" env-default:"curated"`
-		ArtifactsBucket string `yaml:"artifacts_bucket" env:"S3_ARTIFACTS_BUCKET" env-default:"artifacts"`
-		PreparedPrefix  string `yaml:"prepared_prefix" env:"S3_PREPARED_PREFIX" env-default:"source=core_banking/"`
-		PreparedKey     string `yaml:"prepared_key" env:"S3_PREPARED_KEY"`
+		Endpoint       string `yaml:"endpoint" env:"S3_ENDPOINT" env-default:"localhost:9000"`
+		Region         string `yaml:"region" env:"S3_REGION" env-default:"us-east-1"`
+		AccessKey      string `yaml:"access_key" env:"S3_ACCESS_KEY" env-default:"minioadmin"`
+		SecretKey      string `yaml:"secret_key" env:"S3_SECRET_KEY" env-default:"minioadmin"`
+		UseSSL         bool   `yaml:"use_ssl" env:"S3_USE_SSL" env-default:"false"`
+		CuratedBucket  string `yaml:"curated_bucket" env:"S3_CURATED_BUCKET" env-default:"curated"`
+		PreparedPrefix string `yaml:"prepared_prefix" env:"S3_PREPARED_PREFIX" env-default:"source=core_banking/"`
+		PreparedKey    string `yaml:"prepared_key" env:"S3_PREPARED_KEY"`
 	} `yaml:"s3"`
 	Curves struct {
 		BaseURL string `yaml:"base_url" env:"CURVES_BASE_URL" env-default:"http://localhost:8090"`
@@ -36,10 +36,10 @@ type Config struct {
 	} `yaml:"curves"`
 	Run struct {
 		DefaultPortfolioID string        `yaml:"default_portfolio_id" env:"RUN_DEFAULT_PORTFOLIO_ID" env-default:"{snapshot_id}"`
-		DefaultReportDate  string        `yaml:"default_report_dttm" env:"RUN_DEFAULT_REPORT_DTTM" env-default:"1970-01-01"`
 		BatchSize          int           `yaml:"batch_size" env:"RUN_BATCH_SIZE" env-default:"10000"`
 		MaxBatches         int           `yaml:"max_batches" env:"RUN_MAX_BATCHES" env-default:"10000"`
 		MaxAttempts        int           `yaml:"max_attempts" env:"RUN_MAX_ATTEMPTS" env-default:"3"`
+		QueueTTL           time.Duration `yaml:"queue_ttl" env:"RUN_QUEUE_TTL" env-default:"30m"`
 		LeaseTTL           time.Duration `yaml:"lease_ttl" env:"RUN_LEASE_TTL" env-default:"10m"`
 		ScanInterval       time.Duration `yaml:"scan_interval" env:"RUN_SCAN_INTERVAL" env-default:"2s"`
 		PublishTimeout     time.Duration `yaml:"publish_timeout" env:"RUN_PUBLISH_TIMEOUT" env-default:"5s"`

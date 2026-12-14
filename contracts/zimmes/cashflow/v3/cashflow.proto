@@ -1,0 +1,57 @@
+syntax = "proto3";
+
+package zimmes.cashflow.v3;
+
+option go_package = "github.com/TzimmesTeam/control-plane/internal/cashflowv3";
+
+// The subject fixes both stage and encoding. Each attempt has a distinct task_id.
+message Task {
+  string task_id = 1;
+  string run_id = 2;
+  string batch_id = 3;
+  int64 attempt = 4;
+  string snapshot_id = 5;
+  string portfolio_id = 6;
+  string report_dttm = 7; // YYYY-MM-DD
+  string engine_version = 8;
+  ObjectRevision source = 9;
+  int64 source_size_bytes = 10;
+  ObjectRevision curves = 11;
+  optional int64 first_row_group = 12; // Required, zero is valid.
+  int64 row_group_count = 13;
+  int64 deal_count = 14;
+}
+
+// At least one of version_id and etag must be present.
+message ObjectRevision {
+  string uri = 1;
+  string version_id = 2;
+  string etag = 3;
+}
+
+message WorkerEvent {
+  string task_id = 1;
+  oneof payload {
+    TaskProgress progress = 2;
+    TaskSucceeded success = 3;
+    TaskFailed failure = 4;
+  }
+}
+
+message TaskProgress {
+  optional int64 processed_deals = 1; // Required, zero starts the lease.
+}
+
+// The committed PostgreSQL marker is checked separately by Control Plane.
+message TaskSucceeded {}
+
+message TaskFailed {
+  ErrorCode code = 1;
+  string message = 2;
+}
+
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_INVALID_INPUT = 1;
+  ERROR_CODE_DEAL_TOO_LARGE = 2;
+}

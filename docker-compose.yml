@@ -9,7 +9,7 @@ services:
       - "5432:5432"
     volumes:
       - cp_pgdata:/var/lib/postgresql/data
-      - ./migrations:/docker-entrypoint-initdb.d:ro
+      - ${CP_MIGRATIONS_DIR:-../infrastructure/migrations/control-plane}:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d control_plane"]
       interval: 5s
@@ -36,7 +36,6 @@ services:
     command:
       - >-
         mc alias set shared http://host.docker.internal:9000 minioadmin minioadmin;
-        mc mb --ignore-existing shared/artifacts
     restart: "no"
 
   control-plane:
@@ -50,6 +49,7 @@ services:
       CURVES_BASE_URL: "${CURVES_BASE_URL:-http://host.docker.internal:8090}"
       CURVES_PATH: "${CURVES_PATH:-/api/v1/curves}"
       HTTP_PORT: "8080"
+      GRPC_ADDRESS: "0.0.0.0:9090"
     depends_on:
       cp-postgres:
         condition: service_healthy
@@ -59,6 +59,7 @@ services:
         condition: service_completed_successfully
     ports:
       - "8081:8080"
+      - "127.0.0.1:9090:9090"
     restart: unless-stopped
 
 volumes:

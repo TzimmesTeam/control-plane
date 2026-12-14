@@ -23,32 +23,33 @@ type Repository interface {
 	AddTask(context.Context, *models.Task) error
 	GetTask(context.Context, string) (*models.Delivery, error)
 	FinishTask(context.Context, string) error
+	AcceptAttempt(context.Context, *models.Batch) error
 	ClaimTasks(context.Context, int, time.Duration) ([]models.Task, error)
+	RecordProgress(context.Context, string, int64, time.Duration) error
 	MarkSent(context.Context, string, time.Duration) error
 	ReleaseTask(context.Context, string) error
 	ExpiredTasks(context.Context, int) ([]models.Task, error)
 }
 type ObjectStore interface {
 	Resolve(context.Context, string) (string, error)
-	Plan(context.Context, *models.Run, int, int) ([]models.Batch, string, string, error)
-	SaveCurves(context.Context, *models.Run, []byte) (string, error)
+	Plan(context.Context, *models.Run, int, int) ([]models.Batch, models.ObjectRevision, error)
+	SaveCurves(context.Context, *models.Run, []byte) (string, models.ObjectRevision, error)
 }
 type CurveSource interface {
 	Fetch(ctx context.Context, snapshotDate string) ([]byte, error)
 }
 type Publisher interface {
-	PublishTask(context.Context, string, string, any) error
+	PublishTask(context.Context, *models.Task) error
 }
 type Settings struct {
 	BatchSize          int
 	MaxBatches         int
 	MaxAttempts        int
 	ScanInterval       time.Duration
+	QueueTTL           time.Duration
 	LeaseTTL           time.Duration
 	PublishTimeout     time.Duration
-	TaskSubject        string
 	DefaultPortfolioID string
-	DefaultReportDate  string
 }
 type Service struct {
 	repo   Repository
@@ -63,8 +64,8 @@ func NewService(log *slog.Logger, repo Repository, store ObjectStore, curves Cur
 	if repo == nil || store == nil || curves == nil || pub == nil {
 		return nil, fmt.Errorf("service: missing dependency")
 	}
-	if cfg.BatchSize < 1 || cfg.MaxBatches < 1 || cfg.MaxAttempts < 1 || cfg.ScanInterval <= 0 || cfg.LeaseTTL <= 0 || cfg.PublishTimeout <= 0 || cfg.TaskSubject == "" {
-		return nil, fmt.Errorf("service: invalid settings")
+	if err := cfg.validate(); err != nil {
+		return nil, err
 	}
 	if log == nil {
 		log = slog.Default()
@@ -74,22 +75,27 @@ func NewService(log *slog.Logger, repo Repository, store ObjectStore, curves Cur
 	return &Service{repo: repo, store: store, curves: curves, pub: pub, cfg: settings, log: log}, nil
 }
 
-const defaultReportDate = "1970-01-01"
-
 func (cfg *Settings) setDefaults() {
+	if cfg.QueueTTL == 0 {
+		cfg.QueueTTL = 30 * time.Minute
+	}
 	if cfg.DefaultPortfolioID == "" {
 		cfg.DefaultPortfolioID = "{snapshot_id}"
-	}
-	if cfg.DefaultReportDate == "" {
-		cfg.DefaultReportDate = defaultReportDate
 	}
 }
 
 func (s *Service) Run(ctx context.Context) {
+	// Source resolution may block for a full planning lease. Keep delivery independent.
+	done := make(chan struct{})
+	go func() { defer close(done); s.poll(ctx, s.plan) }()
+	s.poll(ctx, s.deliver)
+	<-done
+}
+func (s *Service) poll(ctx context.Context, tick func(context.Context)) {
 	ticker := time.NewTicker(s.cfg.ScanInterval)
 	defer ticker.Stop()
 	for {
-		s.Tick(ctx)
+		tick(ctx)
 		select {
 		case <-ctx.Done():
 			return
@@ -98,6 +104,10 @@ func (s *Service) Run(ctx context.Context) {
 	}
 }
 func (s *Service) Tick(ctx context.Context) {
+	s.plan(ctx)
+	s.deliver(ctx)
+}
+func (s *Service) plan(ctx context.Context) {
 	runs, err := s.repo.ActiveRuns(ctx, 100)
 	if err != nil {
 		s.log.Error("load active runs", "error", err)
@@ -114,6 +124,8 @@ func (s *Service) Tick(ctx context.Context) {
 			}
 		}
 	}
+}
+func (s *Service) deliver(ctx context.Context) {
 	expired, err := s.repo.ExpiredTasks(ctx, 100)
 	if err != nil {
 		s.log.Error("load expired tasks", "error", err)
@@ -139,10 +151,10 @@ func (s *Service) dispatch(ctx context.Context) {
 		}
 		task := tasks[0]
 		publishCtx, cancel := context.WithTimeout(ctx, s.cfg.PublishTimeout)
-		err = s.pub.PublishTask(publishCtx, s.cfg.TaskSubject, task.ID, task)
+		err = s.pub.PublishTask(publishCtx, &task)
 		cancel()
 		if err == nil {
-			err = s.repo.MarkSent(ctx, task.ID, s.cfg.LeaseTTL)
+			err = s.repo.MarkSent(ctx, task.ID, s.cfg.QueueTTL)
 		} else {
 			if releaseErr := s.repo.ReleaseTask(ctx, task.ID); releaseErr != nil {
 				s.log.Error("release task", "task_id", task.ID, "error", releaseErr)
@@ -153,4 +165,11 @@ func (s *Service) dispatch(ctx context.Context) {
 			return
 		}
 	}
+}
+
+func (cfg *Settings) validate() error {
+	if cfg == nil || cfg.BatchSize < 1 || cfg.MaxBatches < 1 || cfg.MaxAttempts < 1 || cfg.ScanInterval <= 0 || cfg.QueueTTL < 0 || cfg.LeaseTTL > (1<<62-1) || cfg.LeaseTTL <= 0 || cfg.PublishTimeout <= 0 {
+		return fmt.Errorf("service: invalid settings")
+	}
+	return nil
 }

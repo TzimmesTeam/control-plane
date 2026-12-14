@@ -3,6 +3,8 @@ package nats
 import (
 	"context"
 	"errors"
+	pb "github.com/TzimmesTeam/control-plane/internal/cashflowv3"
+	"google.golang.org/protobuf/proto"
 	"io"
 	"log/slog"
 	"testing"
@@ -26,14 +28,18 @@ func (f *fakeHandler) HandleResult(_ context.Context, result *events.Result) err
 func TestResultRoutingAndRecovery(t *testing.T) {
 	broker := &Broker{log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	handler := &fakeHandler{}
-	if err := broker.route(context.Background(), handler, []byte(`{"task_id":"task","status":"success"}`)); err != nil || handler.result.TaskID != "task" {
-		t.Fatal("result not routed", err)
+	data, err := proto.Marshal(&pb.WorkerEvent{TaskId: "task", Payload: &pb.WorkerEvent_Success{Success: &pb.TaskSucceeded{}}})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := broker.route(context.Background(), handler, []byte(`{`)); !errors.Is(err, models.ErrInvalid) {
-		t.Fatal("malformed JSON must be terminated")
+	if routeErr := broker.route(t.Context(), handler, data); routeErr != nil || handler.result.TaskID != "task" {
+		t.Fatal("not routed", routeErr)
+	}
+	if routeErr := broker.route(t.Context(), handler, []byte(`{"task_id":"task","status":"success"}`)); !errors.Is(routeErr, models.ErrInvalid) {
+		t.Fatal("accepted JSON")
 	}
 	handler.panic = true
-	if err := broker.route(context.Background(), handler, []byte(`{}`)); err == nil || errors.Is(err, models.ErrInvalid) {
-		t.Fatal("panic must be contained and retriable")
+	if routeErr := broker.route(t.Context(), handler, data); routeErr == nil || errors.Is(routeErr, models.ErrInvalid) {
+		t.Fatal("panic must be retriable")
 	}
 }

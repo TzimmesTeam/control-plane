@@ -36,13 +36,28 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish auxiliary image
+        uses: docker/build-push-action@v6
+        with:
+          context: tools/curves_mock
+          file: tools/curves_mock/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ steps.image.outputs.name }}-curves:${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+            ${{ startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-') && format('{0}-curves:latest', steps.image.outputs.name) || '' }}
+          cache-from: type=gha,scope=aux
+          cache-to: type=gha,scope=aux,mode=max
+          sbom: true
       - uses: docker/build-push-action@v7.4.0
         with:
           context: .
           file: Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.image.outputs.name }}:${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+          tags: |
+            ${{ steps.image.outputs.name }}:${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+            ${{ startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-') && format('{0}:latest', steps.image.outputs.name) || '' }}
           build-args: |
             GO_VERSION=${{ inputs.go-version }}
             MAIN_PACKAGE=${{ inputs.main-package }}
