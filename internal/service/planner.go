@@ -181,6 +181,11 @@ func newTask(run *models.Run, batch *models.Batch, attempt int) models.Task {
 	}
 
 	task.SourceSize = run.SourceSize
+	if run.Native {
+		task.ResultBucket = run.ReportBucket
+		task.ModelRevision = "v2.1-discount-only"
+		task.Scenarios = []string{"base", "flattener", "parallel_down", "parallel_up", "short_down", "short_up", "steepener"}
+	}
 	task.CurvesVersion = run.CurvesVersion
 	task.CurvesETag = run.CurvesETag
 	task.FirstRowGroup = batch.FirstRowGroup

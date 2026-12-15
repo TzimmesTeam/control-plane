@@ -18,6 +18,7 @@ const (
 	Waiting   State = "waiting"
 	Preparing State = "preparing"
 	Running   State = "running"
+	Reporting State = "reporting"
 	Succeeded State = "succeeded"
 	Failed    State = "failed"
 	Canceled  State = "canceled"
@@ -38,7 +39,16 @@ type ObjectRevision struct {
 	Size      int64
 }
 
+type ReportObject struct {
+	Key     string `json:"key"`
+	Version string `json:"version"`
+	SHA256  string `json:"sha256"`
+	Size    int    `json:"size"`
+}
 type Run struct {
+	Native           bool      `json:"native_s3,omitempty"`
+	ReportBucket     string    `json:"report_bucket,omitempty"`
+	ReportRevision   string    `json:"report_revision,omitempty"`
 	ID               string    `json:"run_id"`
 	SnapshotID       string    `json:"snapshot_id"`
 	PortfolioID      string    `json:"portfolio_id,omitempty"`
@@ -65,36 +75,40 @@ type Run struct {
 	UpdatedAt        time.Time `json:"updated_at"`
 }
 type Batch struct {
-	ID            string `json:"batch_id"`
-	RunID         string `json:"run_id"`
-	Seq           int    `json:"seq"`
-	DealCount     int    `json:"deal_count"`
-	FirstRowGroup *int   `json:"first_row_group,omitempty"`
-	RowGroupCount int    `json:"row_group_count,omitempty"`
-	Stage         Stage  `json:"stage"`
-	TaskID        string `json:"task_id"`
-	Error         string `json:"error,omitempty"`
+	Manifest      *ReportObject `json:"manifest,omitempty"`
+	ID            string        `json:"batch_id"`
+	RunID         string        `json:"run_id"`
+	Seq           int           `json:"seq"`
+	DealCount     int           `json:"deal_count"`
+	FirstRowGroup *int          `json:"first_row_group,omitempty"`
+	RowGroupCount int           `json:"row_group_count,omitempty"`
+	Stage         Stage         `json:"stage"`
+	TaskID        string        `json:"task_id"`
+	Error         string        `json:"error,omitempty"`
 }
 type Task struct {
-	ID            string `json:"task_id"`
-	RunID         string `json:"run_id"`
-	BatchID       string `json:"batch_id"`
-	SnapshotID    string `json:"snapshot_id"`
-	Stage         Stage  `json:"stage"`
-	Attempt       int    `json:"attempt"`
-	PortfolioID   string `json:"portfolio_id"`
-	ReportDate    string `json:"report_dttm"`
-	SourceURI     string `json:"source_uri"`
-	SourceVersion string `json:"source_version_id,omitempty"`
-	SourceETag    string `json:"source_etag,omitempty"`
-	CurvesURI     string `json:"curves_uri"`
-	EngineVersion string `json:"engine_version,omitempty"`
-	SourceSize    int64  `json:"source_size_bytes,omitempty"`
-	CurvesVersion string `json:"curves_version_id,omitempty"`
-	CurvesETag    string `json:"curves_etag,omitempty"`
-	FirstRowGroup *int   `json:"first_row_group,omitempty"`
-	RowGroupCount int    `json:"row_group_count,omitempty"`
-	DealCount     int    `json:"deal_count,omitempty"`
+	ResultBucket  string   `json:"result_bucket,omitempty"`
+	ModelRevision string   `json:"model_revision,omitempty"`
+	Scenarios     []string `json:"scenarios,omitempty"`
+	ID            string   `json:"task_id"`
+	RunID         string   `json:"run_id"`
+	BatchID       string   `json:"batch_id"`
+	SnapshotID    string   `json:"snapshot_id"`
+	Stage         Stage    `json:"stage"`
+	Attempt       int      `json:"attempt"`
+	PortfolioID   string   `json:"portfolio_id"`
+	ReportDate    string   `json:"report_dttm"`
+	SourceURI     string   `json:"source_uri"`
+	SourceVersion string   `json:"source_version_id,omitempty"`
+	SourceETag    string   `json:"source_etag,omitempty"`
+	CurvesURI     string   `json:"curves_uri"`
+	EngineVersion string   `json:"engine_version,omitempty"`
+	SourceSize    int64    `json:"source_size_bytes,omitempty"`
+	CurvesVersion string   `json:"curves_version_id,omitempty"`
+	CurvesETag    string   `json:"curves_etag,omitempty"`
+	FirstRowGroup *int     `json:"first_row_group,omitempty"`
+	RowGroupCount int      `json:"row_group_count,omitempty"`
+	DealCount     int      `json:"deal_count,omitempty"`
 }
 type Delivery struct {
 	Task       Task

@@ -2,7 +2,7 @@ ARG GO_VERSION=1.25.7
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine AS builder
 
 ARG TARGETOS=linux
-ARG TARGETARCH=amd64
+ARG TARGETARCH
 ARG MAIN_PACKAGE=./cmd/controlplane
 
 WORKDIR /app

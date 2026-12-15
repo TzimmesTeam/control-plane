@@ -22,12 +22,16 @@ type RunService interface {
 	CancelRun(context.Context, string) (*models.Run, error)
 }
 type Handler struct {
-	log *slog.Logger
-	svc RunService
+	Reports interface{ Register(gin.IRouter) }
+	log     *slog.Logger
+	svc     RunService
 }
 
 func NewHandler(log *slog.Logger, svc RunService) *Handler { return &Handler{log: log, svc: svc} }
 func (h *Handler) Register(router gin.IRouter) {
+	if h.Reports != nil {
+		h.Reports.Register(router)
+	}
 	router.POST("/v1/runs", h.create)
 	router.GET("/v1/runs", h.lookup)
 	router.GET("/v1/runs/:run_id", h.get)

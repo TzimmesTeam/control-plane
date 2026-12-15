@@ -16,6 +16,7 @@ import (
 	"github.com/TzimmesTeam/control-plane/internal/config"
 	"github.com/TzimmesTeam/control-plane/internal/curves"
 	"github.com/TzimmesTeam/control-plane/internal/http/runs"
+	"github.com/TzimmesTeam/control-plane/internal/report"
 	"github.com/TzimmesTeam/control-plane/internal/repository/postgres"
 	"github.com/TzimmesTeam/control-plane/internal/service"
 	"github.com/TzimmesTeam/control-plane/internal/snapshotgrpc"
@@ -23,6 +24,7 @@ import (
 )
 
 type App struct {
+	reporter *report.Reporter
 	rpc      *grpc.Server
 	address  string
 	http     *httpapp.App
@@ -78,11 +80,17 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 			messaging.Close()
 		}
 	}()
+	if cfg.Native && cfg.ReportBucket == "" {
+		return nil, errors.New("native S3 requires a report bucket")
+	}
+	reader := &report.Reporter{Repo: repo, Store: store, Log: log, Analytics: cfg.Analytics, Password: cfg.AnalyticsPassword}
 	svc, err := service.NewService(log, repo, store, curveClient, messaging, &service.Settings{
-		BatchSize:   cfg.Run.BatchSize,
-		MaxBatches:  cfg.Run.MaxBatches,
-		MaxAttempts: cfg.Run.MaxAttempts,
-		LeaseTTL:    cfg.Run.LeaseTTL, QueueTTL: cfg.Run.QueueTTL,
+		Native: cfg.Native, Verify: reader.Verify,
+		ReportBucket: cfg.ReportBucket,
+		BatchSize:    cfg.Run.BatchSize,
+		MaxBatches:   cfg.Run.MaxBatches,
+		MaxAttempts:  cfg.Run.MaxAttempts,
+		LeaseTTL:     cfg.Run.LeaseTTL, QueueTTL: cfg.Run.QueueTTL,
 		ScanInterval:       cfg.Run.ScanInterval,
 		PublishTimeout:     cfg.Run.PublishTimeout,
 		DefaultPortfolioID: cfg.Run.DefaultPortfolioID,
@@ -90,9 +98,18 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 	if err != nil {
 		return nil, err
 	}
-	server := httpapp.New(log, cfg.HTTP, runs.NewHandler(log, svc), map[string]httpapp.ReadinessCheck{"postgres": repo.Ping, "nats": messaging.Ping})
+	handler := runs.NewHandler(log, svc)
+	var reporter *report.Reporter
+	if cfg.ReportBucket != "" {
+		if cfg.Analytics != "" && cfg.AnalyticsPassword == "" {
+			return nil, errors.New("analytics password required")
+		}
+		reporter = reader
+		handler.Reports = reporter
+	}
+	server := httpapp.New(log, cfg.HTTP, handler, map[string]httpapp.ReadinessCheck{"postgres": repo.Ping, "nats": messaging.Ping})
 	success = true
-	return &App{rpc: snapshotgrpc.New(svc, log), address: cfg.GRPCAddress, http: server, repo: repo, broker: messaging, service: svc, shutdown: cfg.HTTP.ShutdownTimeout, stop: make(chan struct{}), stopped: make(chan struct{})}, nil
+	return &App{reporter: reporter, rpc: snapshotgrpc.New(svc, log), address: cfg.GRPCAddress, http: server, repo: repo, broker: messaging, service: svc, shutdown: cfg.HTTP.ShutdownTimeout, stop: make(chan struct{}), stopped: make(chan struct{})}, nil
 }
 func (a *App) Run(ctx context.Context) (runErr error) {
 	defer close(a.stopped)
@@ -115,6 +132,12 @@ func (a *App) Run(ctx context.Context) (runErr error) {
 		return errors.Join(err, a.broker.Stop(stopCtx))
 	}
 	var wg sync.WaitGroup
+	if a.reporter != nil {
+		wg.Go(func() { a.reporter.Run(bg) })
+		if a.reporter.Analytics != "" {
+			wg.Go(func() { a.reporter.Import(bg) })
+		}
+	}
 	wg.Add(1)
 	go func() {
 		defer wg.Done()

@@ -42,6 +42,9 @@ type Publisher interface {
 	PublishTask(context.Context, *models.Task) error
 }
 type Settings struct {
+	Native             bool
+	Verify             func(context.Context, *models.Run, *models.Task, *models.ReportObject) (*models.ReportObject, error)
+	ReportBucket       string
 	BatchSize          int
 	MaxBatches         int
 	MaxAttempts        int
@@ -151,6 +154,9 @@ func (s *Service) dispatch(ctx context.Context) {
 		}
 		task := tasks[0]
 		publishCtx, cancel := context.WithTimeout(ctx, s.cfg.PublishTimeout)
+		if task.ResultBucket != "" {
+			s.logTiming("dispatch_s3", &task)
+		}
 		err = s.pub.PublishTask(publishCtx, &task)
 		cancel()
 		if err == nil {

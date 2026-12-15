@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	taskSuffix  = ".cashflow.v3.tasks"
-	eventSuffix = ".cashflow.v3.events"
+	nativeSuffix = ".cashflow.v3.s3tasks"
+	taskSuffix   = ".cashflow.v3.tasks"
+	eventSuffix  = ".cashflow.v3.events"
 )
 
 type EventHandler interface {
@@ -47,7 +48,7 @@ func New(ctx context.Context, url, stream, prefix string, log *slog.Logger) (*Br
 		nc.Close()
 		return nil, err
 	}
-	_, err = js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{Name: stream, Subjects: []string{prefix + taskSuffix, prefix + eventSuffix}, Retention: jetstream.WorkQueuePolicy, Storage: jetstream.FileStorage, Duplicates: 10 * time.Minute})
+	_, err = js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{Name: stream, Subjects: []string{prefix + taskSuffix, prefix + nativeSuffix, prefix + eventSuffix}, Retention: jetstream.WorkQueuePolicy, Storage: jetstream.FileStorage, Duplicates: 10 * time.Minute})
 	if err != nil {
 		nc.Close()
 		return nil, err
@@ -59,7 +60,11 @@ func (b *Broker) PublishTask(ctx context.Context, value *models.Task) error {
 	if err != nil {
 		return err
 	}
-	_, err = b.js.Publish(ctx, b.prefix+taskSuffix, data, jetstream.WithMsgID(value.ID))
+	suffix := taskSuffix
+	if value.ResultBucket != "" {
+		suffix = nativeSuffix
+	}
+	_, err = b.js.Publish(ctx, b.prefix+suffix, data, jetstream.WithMsgID(value.ID))
 	return err
 }
 func (b *Broker) Ping(ctx context.Context) error {
@@ -84,9 +89,10 @@ func (b *Broker) Start(ctx, consumerCtx context.Context, handler EventHandler) e
 	if err != nil {
 		return err
 	}
+	// A large pull can reserve all 32 pending messages for one replica.
 	consumption, err := consumer.Consume(func(msg jetstream.Msg) {
 		b.handleMessage(consumerCtx, handler, msg)
-	})
+	}, jetstream.PullMaxMessages(4))
 	if err != nil {
 		return err
 	}
@@ -94,9 +100,13 @@ func (b *Broker) Start(ctx, consumerCtx context.Context, handler EventHandler) e
 	return nil
 }
 func (b *Broker) handleMessage(consumerCtx context.Context, handler EventHandler, msg jetstream.Msg) {
-	handleCtx, cancel := context.WithTimeout(consumerCtx, 30*time.Second)
-	defer cancel()
+	// Dense schedules can take longer than AckWait to validate and publish to S3.
+	// Stop the heartbeat before settling the delivery, including on cancellation.
+	handleCtx, cancel := context.WithTimeout(consumerCtx, 4*time.Minute)
+	done := b.extendDelivery(handleCtx, msg)
 	routeErr := b.route(handleCtx, handler, msg.Data())
+	cancel()
+	<-done
 	var settle error
 	switch {
 	case errors.Is(routeErr, models.ErrInvalid):
@@ -152,3 +162,27 @@ func (b *Broker) Stop(ctx context.Context) error {
 	return nil
 }
 func (b *Broker) Close() { b.nc.Close() }
+
+func (b *Broker) extendDelivery(handleCtx context.Context, msg jetstream.Msg) <-chan struct{} {
+	interval := 15 * time.Second
+	if os.Getenv("CP_TEST_DROP_ACK") == "true" {
+		interval = time.Second
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-handleCtx.Done():
+				return
+			case <-ticker.C:
+				if err := msg.InProgress(); err != nil {
+					b.log.Warn("extend result delivery", "error", err)
+				}
+			}
+		}
+	}()
+	return done
+}

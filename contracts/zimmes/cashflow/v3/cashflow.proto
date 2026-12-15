@@ -20,6 +20,10 @@ message Task {
   optional int64 first_row_group = 12; // Required, zero is valid.
   int64 row_group_count = 13;
   int64 deal_count = 14;
+  string storage_mode = 15;
+  string result_bucket = 16;
+  string model_revision = 17;
+  repeated string scenarios = 18;
 }
 
 // At least one of version_id and etag must be present.
@@ -43,7 +47,28 @@ message TaskProgress {
 }
 
 // The committed PostgreSQL marker is checked separately by Control Plane.
-message TaskSucceeded {}
+message TaskSucceeded {
+  ResultObject manifest = 1;
+}
+
+message ResultObject {
+  string key = 1;
+  string version = 2;
+  string sha256 = 3;
+  int64 size = 4;
+}
+
+message ResultPair {
+  ResultObject cashflow = 1;
+  ResultObject valuation = 2;
+}
+
+message ResultManifest {
+  Task input = 1;
+  repeated ResultPair parts = 2;
+  int64 deals = 3;
+  uint32 schema_version = 4;
+}
 
 message TaskFailed {
   ErrorCode code = 1;
