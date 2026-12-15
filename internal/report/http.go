@@ -32,17 +32,10 @@ type filter struct {
 
 var label = regexp.MustCompile("^[a-zA-Z0-9_]{1,64}$")
 
-func parseFilter(query url.Values) (filter, error) {
-	selection := filter{query.Get("deal"), query.Get("currency"), query.Get("scenario"), query.Get("date"), query.Get("event")}
-	for key, items := range query {
-		switch key {
-		case "deal", "currency", "scenario", "date", "event", "cursor", "limit", "revision", "format":
-		default:
-			return selection, models.ErrInvalid
-		}
-		if len(items) != 1 {
-			return selection, models.ErrInvalid
-		}
+func parseFilter(query url.Values) (*filter, error) {
+	selection := &filter{query.Get("deal"), query.Get("currency"), query.Get("scenario"), query.Get("date"), query.Get("event")}
+	if !validKeys(query) {
+		return nil, models.ErrInvalid
 	}
 	if selection.Deal != "" {
 		id, err := strconv.ParseInt(selection.Deal, 10, 64)
@@ -69,18 +62,18 @@ func parseFilter(query url.Values) (filter, error) {
 	return selection, nil
 }
 
-func (selection filter) matches(row *Payment) bool {
+func (selection *filter) matches(row *Payment) bool {
 	return (selection.Deal == "" || selection.Deal == row.Deal) && (selection.Currency == "" || selection.Currency == row.Currency) &&
 		(selection.Scenario == "" || selection.Scenario == row.Scenario) && (selection.Event == "" || selection.Event == row.Event) &&
 		(selection.Date == "" || selection.Date == row.Date)
 }
 
-func cursor(run *models.Run, selection filter, offset int64) string {
+func cursor(run *models.Run, selection *filter, offset int64) string {
 	data, _ := json.Marshal(selection)
 	token := fmt.Sprintf("%d:%s", offset, s3.Digest([]byte(fmt.Sprintf("%s:%s:%s:%d", run.ID, run.ReportRevision, data, offset))))
 	return base64.RawURLEncoding.EncodeToString([]byte(token))
 }
-func start(run *models.Run, selection filter, token string) (int64, error) {
+func start(run *models.Run, selection *filter, token string) (int64, error) {
 	if token == "" {
 		return 0, nil
 	}
@@ -127,7 +120,7 @@ func (worker *Reporter) load(ctx context.Context, run *models.Run) (*Manifest, e
 
 type visit func(*Payment, int64) error
 
-func (worker *Reporter) walkS3(ctx context.Context, run *models.Run, manifest *Manifest, selection filter, offset int64, emit visit) error {
+func (worker *Reporter) walkS3(ctx context.Context, run *models.Run, manifest *Manifest, selection *filter, offset int64, emit visit) error {
 	deal, _ := strconv.ParseInt(selection.Deal, 10, 64)
 	var index int64
 	for _, part := range manifest.Parts {
@@ -144,17 +137,10 @@ func (worker *Reporter) walkS3(ctx context.Context, run *models.Run, manifest *M
 		if err != nil || len(rows) != part.Rows {
 			return errors.New("invalid Parquet part")
 		}
-		for pos := range rows {
-			if err = ctx.Err(); err != nil {
-				return err
-			}
-			if index >= offset && selection.matches(&rows[pos]) {
-				if err = emit(&rows[pos], index); err != nil {
-					return err
-				}
-			}
-			index++
+		if err = emitRows(ctx, rows, selection, index, offset, emit); err != nil {
+			return err
 		}
+		index = end
 	}
 	return nil
 }
@@ -204,6 +190,11 @@ func (worker *Reporter) serve(web *gin.Context, route string) {
 		web.JSON(200, gin.H{"revision": run.ReportRevision, "summary": manifest.Summary, "import_status": status})
 		return
 	}
+	worker.servePayments(web, route, run, manifest, selection)
+}
+func (worker *Reporter) servePayments(web *gin.Context, route string, run *models.Run, manifest *Manifest, selection *filter) {
+	ctx := web.Request.Context()
+	var err error
 	if route == "export" {
 		format := web.DefaultQuery("format", "csv")
 		if (format != "csv" && format != "xlsx") || web.Query("cursor") != "" {
@@ -243,4 +234,33 @@ func (worker *Reporter) serve(web *gin.Context, route string) {
 		}
 		web.Status(503)
 	}
+}
+
+func validKeys(query url.Values) bool {
+	for key, items := range query {
+		switch key {
+		case "deal", "currency", "scenario", "date", "event", "cursor", "limit", "revision", "format":
+		default:
+			return false
+		}
+		if len(items) != 1 {
+			return false
+		}
+	}
+	return true
+}
+
+func emitRows(ctx context.Context, rows []Payment, selection *filter, index, offset int64, emit visit) error {
+	for pos := range rows {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if index >= offset && selection.matches(&rows[pos]) {
+			if err := emit(&rows[pos], index); err != nil {
+				return err
+			}
+		}
+		index++
+	}
+	return nil
 }

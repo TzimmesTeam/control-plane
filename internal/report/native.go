@@ -61,18 +61,9 @@ func readPart[Row any](ctx context.Context, worker *Reporter, run *models.Run, o
 }
 
 func (worker *Reporter) Verify(ctx context.Context, run *models.Run, task *models.Task, pointer *models.ReportObject) (*models.ReportObject, error) {
-	prefix := "runs/" + run.ID + "/" + task.BatchID + "/" + task.ID + "/"
-	if task.ResultBucket != run.ReportBucket || !strings.HasPrefix(pointer.Key, prefix) || !uploadName.MatchString(strings.TrimPrefix(pointer.Key, prefix)) {
-		return nil, models.ErrInvalid
-	}
-	data, err := worker.Store.ReadReport(ctx, run, *pointer)
+	raw, err := worker.readManifest(ctx, run, task, pointer)
 	if err != nil {
 		return nil, err
-	}
-	var raw pb.ResultManifest
-	expected, err := broker.WireTask(task)
-	if err != nil || proto.Unmarshal(data, &raw) != nil || raw.SchemaVersion != 1 || !proto.Equal(raw.Input, expected) || raw.Deals != int64(task.DealCount) || len(raw.Parts) == 0 || len(raw.Parts) > task.DealCount {
-		return nil, fmt.Errorf("%w: manifest input mismatch", models.ErrInvalid)
 	}
 	batch := models.Batch{ID: task.BatchID, TaskID: task.ID, DealCount: task.DealCount, FirstRowGroup: task.FirstRowGroup, RowGroupCount: task.RowGroupCount}
 	currencies, err := worker.Store.Currencies(ctx, run, &batch)
@@ -97,23 +88,11 @@ func (worker *Reporter) Verify(ctx context.Context, run *models.Run, task *model
 		if readErr != nil {
 			return nil, readErr
 		}
-		page := make([]Payment, 0, partSize)
-		err = join(flows, prices, task.Scenarios, currencies, reportDate, func(row Payment) error {
-			if addErr := values.add(&row); addErr != nil {
-				return addErr
-			}
-			page = append(page, row)
-			if len(page) < partSize {
-				return nil
-			}
-			saveErr := worker.savePage(ctx, run, &batch, owner, &result, page)
-			page = page[:0]
-			return saveErr
-		})
-		if err != nil {
+		emit, flush := worker.pageWriter(ctx, run, &batch, owner, &result, values)
+		if err = join(flows, prices, task.Scenarios, currencies, reportDate, emit); err != nil {
 			return nil, err
 		}
-		if err = worker.savePage(ctx, run, &batch, owner, &result, page); err != nil {
+		if err = flush(); err != nil {
 			return nil, err
 		}
 	}
@@ -124,7 +103,7 @@ func (worker *Reporter) Verify(ctx context.Context, run *models.Run, task *model
 	if err != nil {
 		return nil, err
 	}
-	data, err = json.Marshal(result)
+	data, err := json.Marshal(result)
 	if err != nil {
 		return nil, err
 	}
@@ -140,13 +119,9 @@ func join(flows []flow, prices []price, scenarios []string, currencies map[int64
 	if len(flows) == 0 {
 		return models.ErrInvalid
 	}
-	amounts := make(map[identity]float64, len(prices))
-	for _, item := range prices {
-		key := identity{item.Deal, item.Seq, item.Scenario}
-		if _, exists := amounts[key]; exists || math.IsNaN(item.Value) || math.IsInf(item.Value, 0) {
-			return fmt.Errorf("%w: duplicate or invalid valuation", models.ErrInvalid)
-		}
-		amounts[key] = item.Value
+	amounts, err := indexPrices(prices)
+	if err != nil {
+		return err
 	}
 	var currency string
 	var seq int64
@@ -163,24 +138,8 @@ func join(flows []flow, prices []price, scenarios []string, currencies map[int64
 		date := time.Unix(int64(item.Date)*86400, 0).UTC()
 		row := Payment{Deal: strconv.FormatInt(item.Deal, 10), Sequence: item.Seq, Date: date.Format(time.DateOnly), Currency: currency,
 			Event: item.Kind, Days: item.Days, Amount: strconv.FormatFloat(item.Amount, 'f', 8, 64), Balance: strconv.FormatFloat(item.Balance, 'f', 8, 64), Bucket: bucket(reportDate, date)}
-		for _, scenario := range scenarios {
-			row.Scenario = scenario
-			switch item.Kind {
-			case "repricing", "subsidy_repricing", "time_bucket_end":
-			case "interest", "principal", "prepayment", "close", "subsidy":
-				key := identity{item.Deal, item.Seq, scenario}
-				value, ok := amounts[key]
-				if !ok {
-					return fmt.Errorf("%w: missing valuation", models.ErrInvalid)
-				}
-				delete(amounts, key)
-				row.PV = strconv.FormatFloat(value, 'f', 8, 64)
-			default:
-				return fmt.Errorf("%w: unsupported flow", models.ErrInvalid)
-			}
-			if err := emit(row); err != nil {
-				return err
-			}
+		if err = emitScenarios(&row, item.Deal, scenarios, amounts, emit); err != nil {
+			return err
 		}
 	}
 	if len(amounts) > 0 {
@@ -217,6 +176,77 @@ func (worker *Reporter) merge(ctx context.Context, run *models.Run, batch *model
 			values[total.Dimension] = new(big.Rat)
 		}
 		values[total.Dimension].Add(values[total.Dimension], amount)
+	}
+	return nil
+}
+
+func indexPrices(prices []price) (map[identity]float64, error) {
+	amounts := make(map[identity]float64, len(prices))
+	for _, item := range prices {
+		key := identity{item.Deal, item.Seq, item.Scenario}
+		if _, exists := amounts[key]; exists || math.IsNaN(item.Value) || math.IsInf(item.Value, 0) {
+			return nil, fmt.Errorf("%w: duplicate or invalid valuation", models.ErrInvalid)
+		}
+		amounts[key] = item.Value
+	}
+	return amounts, nil
+}
+
+func (worker *Reporter) pageWriter(ctx context.Context, run *models.Run, batch *models.Batch, owner string, result *Manifest, values totals) (func(Payment) error, func() error) {
+	page := make([]Payment, 0, partSize)
+	flush := func() error {
+		saveErr := worker.savePage(ctx, run, batch, owner, result, page)
+		page = page[:0]
+		return saveErr
+	}
+	return func(row Payment) error {
+		if err := values.add(&row); err != nil {
+			return err
+		}
+		page = append(page, row)
+		if len(page) == partSize {
+			return flush()
+		}
+		return nil
+	}, flush
+}
+
+func (worker *Reporter) readManifest(ctx context.Context, run *models.Run, task *models.Task, pointer *models.ReportObject) (*pb.ResultManifest, error) {
+	prefix := "runs/" + run.ID + "/" + task.BatchID + "/" + task.ID + "/"
+	if task.ResultBucket != run.ReportBucket || !strings.HasPrefix(pointer.Key, prefix) || !uploadName.MatchString(strings.TrimPrefix(pointer.Key, prefix)) {
+		return nil, models.ErrInvalid
+	}
+	data, err := worker.Store.ReadReport(ctx, run, *pointer)
+	if err != nil {
+		return nil, err
+	}
+	var raw pb.ResultManifest
+	expected, err := broker.WireTask(task)
+	if err != nil || proto.Unmarshal(data, &raw) != nil || raw.SchemaVersion != 1 || !proto.Equal(raw.Input, expected) || raw.Deals != int64(task.DealCount) || len(raw.Parts) == 0 || len(raw.Parts) > task.DealCount {
+		return nil, fmt.Errorf("%w: manifest input mismatch", models.ErrInvalid)
+	}
+	return &raw, nil
+}
+
+func emitScenarios(row *Payment, deal int64, scenarios []string, amounts map[identity]float64, emit func(Payment) error) error {
+	for _, scenario := range scenarios {
+		row.Scenario = scenario
+		switch row.Event {
+		case "repricing", "subsidy_repricing", "time_bucket_end":
+		case "interest", "principal", "prepayment", "close", "subsidy":
+			key := identity{deal, row.Sequence, scenario}
+			value, ok := amounts[key]
+			if !ok {
+				return fmt.Errorf("%w: missing valuation", models.ErrInvalid)
+			}
+			delete(amounts, key)
+			row.PV = strconv.FormatFloat(value, 'f', 8, 64)
+		default:
+			return fmt.Errorf("%w: unsupported flow", models.ErrInvalid)
+		}
+		if emitErr := emit(*row); emitErr != nil {
+			return emitErr
+		}
 	}
 	return nil
 }

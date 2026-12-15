@@ -10,6 +10,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
+	"strconv"
 	"time"
 
 	"github.com/TzimmesTeam/control-plane/internal/domain/models"
@@ -22,13 +24,20 @@ type record struct {
 	Payment
 }
 
+var errMissing = errors.New("incomplete analytics generation")
+
+var analyticsClient = &http.Client{Transport: &http.Transport{
+	Proxy: http.ProxyFromEnvironment, ResponseHeaderTimeout: 10 * time.Second,
+	IdleConnTimeout: 60 * time.Second,
+}}
+
 func (worker *Reporter) query(ctx context.Context, params url.Values, body io.Reader) (io.ReadCloser, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, worker.Analytics+"?"+params.Encode(), body)
 	if err != nil {
 		return nil, err
 	}
 	request.SetBasicAuth("reporter", worker.Password)
-	resp, err := http.DefaultClient.Do(request)
+	resp, err := analyticsClient.Do(request)
 	if err != nil {
 		return nil, err
 	}
@@ -39,19 +48,11 @@ func (worker *Reporter) query(ctx context.Context, params url.Values, body io.Re
 	return resp.Body, nil
 }
 
-func (worker *Reporter) scan(ctx context.Context, generation string, offset, count int64, selection filter, emit visit) error {
-	params := url.Values{"param_generation": {generation}, "param_start": {fmt.Sprint(offset)}, "param_count": {fmt.Sprint(count)}}
-	query := `SELECT * FROM default.report_payments WHERE generation={generation:UUID} AND ordinal>={start:Int64}
- AND NOT throwIf((SELECT count() FROM default.report_payments WHERE generation={generation:UUID})!={count:Int64}, 'incomplete generation')`
-	filtered := false
-	for field, value := range map[string]string{"deal": selection.Deal, "date": selection.Date, "currency": selection.Currency, "scenario": selection.Scenario, "event": selection.Event} {
-		if value != "" {
-			filtered = true
-			params.Set("param_"+field, value)
-			query += " AND " + field + "={" + field + ":String}"
-		}
+func (worker *Reporter) scan(ctx context.Context, generation string, offset, count int64, selection *filter, emit visit) error {
+	if err := worker.checkSize(ctx, generation, count); err != nil {
+		return err
 	}
-	params.Set("query", query+" ORDER BY ordinal SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSONEachRow")
+	params, filtered := selection.scanParams(generation, offset)
 	body, err := worker.query(ctx, params, nil)
 	if err != nil {
 		return err
@@ -89,7 +90,7 @@ func (worker *Reporter) importOne(ctx context.Context, claim *postgres.Claim) er
 	if err != nil {
 		return err
 	}
-	expected, actual := sha256.New(), sha256.New()
+	expected := sha256.New()
 	var buffer bytes.Buffer
 	encoder := json.NewEncoder(io.MultiWriter(&buffer, expected))
 	flush := func() error {
@@ -108,7 +109,7 @@ func (worker *Reporter) importOne(ctx context.Context, claim *postgres.Claim) er
 		buffer.Reset()
 		return nil
 	}
-	err = worker.walkS3(ctx, run, manifest, filter{}, 0, func(row *Payment, index int64) error {
+	err = worker.walkS3(ctx, run, manifest, &filter{}, 0, func(row *Payment, index int64) error {
 		if encodeErr := encoder.Encode(record{claim.Owner, index, *row}); encodeErr != nil {
 			return encodeErr
 		}
@@ -123,14 +124,26 @@ func (worker *Reporter) importOne(ctx context.Context, claim *postgres.Claim) er
 	if err = flush(); err != nil {
 		return err
 	}
+	return worker.verifyImport(ctx, claim.Owner, manifest, expected.Sum(nil))
+}
+func (worker *Reporter) verifyImport(ctx context.Context, generation string, manifest *Manifest, expected []byte) error {
+	actual := sha256.New()
+	values := totals{}
 	check := json.NewEncoder(actual)
-	err = worker.scan(ctx, claim.Owner, 0, manifest.Summary.Rows, filter{}, func(row *Payment, index int64) error {
-		return check.Encode(record{claim.Owner, index, *row})
+	err := worker.scan(ctx, generation, 0, manifest.Summary.Rows, &filter{}, func(row *Payment, index int64) error {
+		if err := values.add(row); err != nil {
+			return err
+		}
+		return check.Encode(record{generation, index, *row})
 	})
 	if err != nil {
 		return err
 	}
-	if !bytes.Equal(expected.Sum(nil), actual.Sum(nil)) {
+	computed, err := values.reduce()
+	if err != nil || !slices.Equal(computed, manifest.Summary.Totals) {
+		return errors.New("analytics financial totals mismatch")
+	}
+	if !bytes.Equal(expected, actual.Sum(nil)) {
 		return errors.New("analytics readback mismatch")
 	}
 	return nil
@@ -153,7 +166,9 @@ func (worker *Reporter) Import(ctx context.Context) {
 				continue
 			}
 			work, cancel := context.WithTimeout(ctx, 25*time.Minute)
+			start := time.Now()
 			err = worker.importOne(work, claim)
+			worker.Log.Info("analytics_import", "run_id", claim.RunID, "duration_ms", time.Since(start).Milliseconds(), "success", err == nil)
 			cancel()
 			if err != nil {
 				worker.Log.Error("analytics import", "run", claim.RunID, "error", err)
@@ -172,7 +187,7 @@ func (worker *Reporter) state(ctx context.Context, run *models.Run) (string, str
 	return worker.Repo.ImportState(ctx, run)
 }
 
-func (worker *Reporter) walk(ctx context.Context, run *models.Run, manifest *Manifest, selection filter, offset int64, emit visit) error {
+func (worker *Reporter) walk(ctx context.Context, run *models.Run, manifest *Manifest, selection *filter, offset int64, emit visit) error {
 	status, generation := worker.state(ctx, run)
 	if status == "active" {
 		started := false
@@ -183,7 +198,51 @@ func (worker *Reporter) walk(ctx context.Context, run *models.Run, manifest *Man
 		if started || err == nil {
 			return err
 		}
+		if errors.Is(err, errMissing) {
+			if resetErr := worker.Repo.RequeueMissing(ctx, run, generation); resetErr != nil {
+				worker.Log.Error("requeue analytics", "error", resetErr)
+			}
+		}
 		worker.Log.Warn("analytics unavailable; using S3", "run", run.ID, "error", err)
 	}
 	return worker.walkS3(ctx, run, manifest, selection, offset, emit)
+}
+
+func (worker *Reporter) checkSize(ctx context.Context, generation string, count int64) error {
+	// A predicate on the payment rows cannot detect a completely lost generation,
+	// especially when the requested filter itself has no matches.
+	params := url.Values{"param_generation": {generation}, "query": {"SELECT count() FROM default.report_payments WHERE generation={generation:UUID} FORMAT TabSeparated"}}
+	check, err := worker.query(ctx, params, nil)
+	if err != nil {
+		return err
+	}
+	raw, err := io.ReadAll(io.LimitReader(check, 64))
+	_ = check.Close()
+	if err != nil {
+		return err
+	}
+	size, err := strconv.ParseInt(string(bytes.TrimSuffix(raw, []byte("\n"))), 10, 64)
+	if err != nil {
+		return err
+	}
+	if size != count {
+		return errMissing
+	}
+	return nil
+}
+
+func (selection *filter) scanParams(generation string, offset int64) (url.Values, bool) {
+	params := url.Values{"param_generation": {generation}}
+	params.Set("param_start", fmt.Sprint(offset))
+	query := `SELECT * FROM default.report_payments WHERE generation={generation:UUID} AND ordinal>={start:Int64}`
+	filtered := false
+	for field, value := range map[string]string{"deal": selection.Deal, "date": selection.Date, "currency": selection.Currency, "scenario": selection.Scenario, "event": selection.Event} {
+		if value != "" {
+			filtered = true
+			params.Set("param_"+field, value)
+			query += " AND " + field + "={" + field + ":String}"
+		}
+	}
+	params.Set("query", query+" ORDER BY ordinal SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSONEachRow")
+	return params, filtered
 }

@@ -3,6 +3,7 @@ package report
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -141,8 +142,10 @@ func (worker *Reporter) Run(ctx context.Context) {
 				continue
 			}
 			work, cancel := context.WithTimeout(ctx, 4*time.Minute)
+			start := time.Now()
 			pointer, err := worker.publish(work, job)
 			cancel()
+			worker.Log.Info("publish_report", "run_id", job.RunID, "report_us", time.Since(start).Microseconds())
 			var revision string
 			var raw []byte
 			if err == nil {
@@ -214,18 +217,22 @@ func (worker *Reporter) savePage(ctx context.Context, run *models.Run, batch *mo
 	if len(page) == 0 {
 		return nil
 	}
+	start := time.Now()
 	var buf bytes.Buffer
 	if err := parquet.Write(&buf, page, parquet.Compression(&parquet.Zstd)); err != nil {
 		return err
 	}
 	name := fmt.Sprintf("%s/%s/%s/%08d.parquet", owner, batch.ID, batch.TaskID, len(manifest.Parts))
+	packed := time.Now()
 	object, err := worker.Store.PutReport(ctx, run, name, buf.Bytes())
 	if err != nil {
 		return err
 	}
+	written := time.Now()
 	if _, err = worker.Store.ReadReport(ctx, run, object); err != nil {
 		return err
 	}
+	worker.Log.Info("report_part", "run_id", run.ID, "task_id", batch.TaskID, "parquet_us", packed.Sub(start).Microseconds(), "put_us", written.Sub(packed).Microseconds(), "readback_us", time.Since(written).Microseconds(), "part_bytes", buf.Len())
 	first, last := int64(1<<63-1), int64(-1<<63)
 	for index := range page {
 		deal, parseErr := strconv.ParseInt(page[index].Deal, 10, 64)
@@ -254,27 +261,15 @@ func (worker *Reporter) writeBatch(ctx context.Context, run *models.Run, batch *
 		return err
 	}
 	defer func() { _ = rows.Close() }()
-	page := make([]Payment, 0, partSize)
-	flush := func() error {
-		saveErr := worker.savePage(ctx, run, batch, owner, manifest, page)
-		page = page[:0]
-		return saveErr
-	}
+	emit, flush := worker.pageWriter(ctx, run, batch, owner, manifest, values)
 	var previous Payment
 	count := 0
 	for rows.Next() {
 		var row Payment
-		var deal int64
-		var amount, balance, pv float64
-		if err = rows.Scan(&deal, &row.Sequence, &row.Date, &row.Event, &amount, &balance, &row.Days, &row.Scenario, &pv); err != nil {
-			return err
+		deal, scanErr := scanPayment(rows, &row)
+		if scanErr != nil {
+			return scanErr
 		}
-		row.Amount = strconv.FormatFloat(amount, 'f', 8, 64)
-		row.Balance = strconv.FormatFloat(balance, 'f', 8, 64)
-		if row.Event != "repricing" && row.Event != "subsidy_repricing" && row.Event != "time_bucket_end" {
-			row.PV = strconv.FormatFloat(pv, 'f', 8, 64)
-		}
-		row.Deal = strconv.FormatInt(deal, 10)
 		if row.Deal != previous.Deal || row.Sequence != previous.Sequence {
 			if count != 0 && count != 7 {
 				return errors.New("incomplete legacy scenario coverage")
@@ -282,34 +277,13 @@ func (worker *Reporter) writeBatch(ctx context.Context, run *models.Run, batch *
 			count = 0
 		}
 		count++
-		if row.Deal != previous.Deal {
-			row.Currency = currencies[deal]
-			if row.Currency == "" {
-				return errors.New("unexpected deal")
-			}
-			delete(currencies, deal)
-		} else {
-			row.Currency = previous.Currency
+		if err = completePayment(&row, &previous, deal, currencies, report); err != nil {
+			return err
 		}
-		if row.Date != previous.Date {
-			date, parseErr := time.Parse(time.DateOnly, row.Date)
-			if parseErr != nil {
-				return parseErr
-			}
-			row.Bucket = bucket(report, date)
-		} else {
-			row.Bucket = previous.Bucket
-		}
-		if err = values.add(&row); err != nil {
+		if err = emit(row); err != nil {
 			return err
 		}
 		previous = row
-		page = append(page, row)
-		if len(page) == partSize {
-			if err = flush(); err != nil {
-				return err
-			}
-		}
 	}
 	if err = rows.Err(); err != nil {
 		return err
@@ -318,4 +292,41 @@ func (worker *Reporter) writeBatch(ctx context.Context, run *models.Run, batch *
 		return errors.New("missing payment coverage")
 	}
 	return flush()
+}
+
+func completePayment(row, previous *Payment, deal int64, currencies map[int64]string, report time.Time) error {
+	if row.Deal != previous.Deal {
+		row.Currency = currencies[deal]
+		if row.Currency == "" {
+			return errors.New("unexpected deal")
+		}
+		delete(currencies, deal)
+	} else {
+		row.Currency = previous.Currency
+	}
+	if row.Date != previous.Date {
+		date, parseErr := time.Parse(time.DateOnly, row.Date)
+		if parseErr != nil {
+			return parseErr
+		}
+		row.Bucket = bucket(report, date)
+	} else {
+		row.Bucket = previous.Bucket
+	}
+	return nil
+}
+
+func scanPayment(rows *sql.Rows, row *Payment) (int64, error) {
+	var deal int64
+	var amount, balance, pv float64
+	if err := rows.Scan(&deal, &row.Sequence, &row.Date, &row.Event, &amount, &balance, &row.Days, &row.Scenario, &pv); err != nil {
+		return 0, err
+	}
+	row.Amount = strconv.FormatFloat(amount, 'f', 8, 64)
+	row.Balance = strconv.FormatFloat(balance, 'f', 8, 64)
+	if row.Event != "repricing" && row.Event != "subsidy_repricing" && row.Event != "time_bucket_end" {
+		row.PV = strconv.FormatFloat(pv, 'f', 8, 64)
+	}
+	row.Deal = strconv.FormatInt(deal, 10)
+	return deal, nil
 }

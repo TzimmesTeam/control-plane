@@ -32,7 +32,7 @@ func (client *Client) PutReport(ctx context.Context, run *models.Run, name strin
 	if info.VersionID == "" || info.VersionID == "null" || info.Size != int64(len(data)) {
 		return Object{}, errors.New("reports require S3 versioning")
 	}
-	return Object{key, info.VersionID, Digest(data), len(data)}, nil
+	return Object{Key: key, Version: info.VersionID, SHA256: Digest(data), Size: len(data)}, nil
 }
 
 func (client *Client) ReadReport(ctx context.Context, run *models.Run, obj Object) ([]byte, error) {
@@ -69,13 +69,12 @@ func (client *Client) Currencies(ctx context.Context, run *models.Run, batch *mo
 	if err != nil {
 		return nil, err
 	}
-	groups := file.RowGroups()
-	if batch.FirstRowGroup == nil || *batch.FirstRowGroup < 0 || batch.RowGroupCount <= 0 || *batch.FirstRowGroup > len(groups)-batch.RowGroupCount {
-		return nil, errors.New("invalid batch bounds")
+	groups, err := batchGroups(file, batch)
+	if err != nil {
+		return nil, err
 	}
-	start := *batch.FirstRowGroup
 	currencies := make(map[int64]string, batch.DealCount)
-	for _, group := range groups[start : start+batch.RowGroupCount] {
+	for _, group := range groups {
 		if group.NumRows() > int64(batch.DealCount-len(currencies)) {
 			return nil, errors.New("excess prepared rows")
 		}
@@ -97,4 +96,13 @@ func (client *Client) Currencies(ctx context.Context, run *models.Run, batch *mo
 		return nil, errors.New("incomplete currency mapping")
 	}
 	return currencies, nil
+}
+
+func batchGroups(file *parquet.File, batch *models.Batch) ([]parquet.RowGroup, error) {
+	groups := file.RowGroups()
+	if batch.FirstRowGroup == nil || *batch.FirstRowGroup < 0 || batch.RowGroupCount <= 0 || *batch.FirstRowGroup > len(groups)-batch.RowGroupCount {
+		return nil, errors.New("invalid batch bounds")
+	}
+	start := *batch.FirstRowGroup
+	return groups[start : start+batch.RowGroupCount], nil
 }

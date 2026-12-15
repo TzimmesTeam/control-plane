@@ -17,9 +17,9 @@ func (repo *Repository) ClaimImport(ctx context.Context) (*Claim, error) {
 		return nil, err
 	}
 	claim := Claim{Owner: uuid.NewString()}
-	err = repo.db.QueryRowContext(ctx, `UPDATE cp_report_imports SET owner=$1,attempts=attempts+1,lease_until=now()+interval '30 minutes'
+	err = repo.db.QueryRowContext(ctx, `UPDATE cp_report_imports SET status='pending',owner=$1,attempts=attempts+1,lease_until=now()+interval '30 minutes'
  WHERE (run_id,revision,schema_version)=(SELECT run_id,revision,schema_version FROM cp_report_imports
- WHERE status='pending' AND schema_version=1 AND lease_until<=now() ORDER BY lease_until FOR UPDATE SKIP LOCKED LIMIT 1)
+ WHERE status IN ('pending','failed') AND schema_version=1 AND lease_until<=now() ORDER BY lease_until FOR UPDATE SKIP LOCKED LIMIT 1)
  RETURNING run_id,attempts`, claim.Owner).Scan(&claim.RunID, &claim.Attempts)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -30,7 +30,7 @@ func (repo *Repository) ClaimImport(ctx context.Context) (*Claim, error) {
 func (repo *Repository) FinishImport(ctx context.Context, job *Claim, ok bool) error {
 	_, err := repo.db.ExecContext(ctx, `UPDATE cp_report_imports SET
  generation=CASE WHEN $3 THEN owner END,status=CASE WHEN $3 THEN 'active' WHEN attempts>=3 THEN 'failed' ELSE 'pending' END,
- lease_until=now()+interval '15 seconds'
+ lease_until=now()+CASE WHEN attempts>=3 THEN interval '10 minutes' ELSE interval '15 seconds' END
  WHERE run_id=$1 AND owner=$2 AND status='pending' AND schema_version=1 AND lease_until>now()
  AND revision=(SELECT revision FROM cp_reports WHERE run_id=$1)`, job.RunID, job.Owner, ok)
 	return err
@@ -46,4 +46,12 @@ func (repo *Repository) ImportState(ctx context.Context, run *models.Run) (strin
 		return "unavailable", ""
 	}
 	return status, generation
+}
+
+// RequeueMissing only invalidates the generation observed by this reader.
+func (repo *Repository) RequeueMissing(ctx context.Context, run *models.Run, generation string) error {
+	_, err := repo.db.ExecContext(ctx, `UPDATE cp_report_imports SET status='pending',
+ owner=NULL,generation=NULL,attempts=0,lease_until=now()
+ WHERE run_id=$1 AND revision=$2 AND schema_version=1 AND status='active' AND generation=$3`, run.ID, run.ReportRevision, generation)
+	return err
 }
