@@ -87,6 +87,10 @@ type Task struct {
 	FirstRowGroup   *int64                 `protobuf:"varint,12,opt,name=first_row_group,json=firstRowGroup,proto3,oneof" json:"first_row_group,omitempty"` // Required, zero is valid.
 	RowGroupCount   int64                  `protobuf:"varint,13,opt,name=row_group_count,json=rowGroupCount,proto3" json:"row_group_count,omitempty"`
 	DealCount       int64                  `protobuf:"varint,14,opt,name=deal_count,json=dealCount,proto3" json:"deal_count,omitempty"`
+	StorageMode     string                 `protobuf:"bytes,15,opt,name=storage_mode,json=storageMode,proto3" json:"storage_mode,omitempty"`
+	ResultBucket    string                 `protobuf:"bytes,16,opt,name=result_bucket,json=resultBucket,proto3" json:"result_bucket,omitempty"`
+	ModelRevision   string                 `protobuf:"bytes,17,opt,name=model_revision,json=modelRevision,proto3" json:"model_revision,omitempty"`
+	Scenarios       []string               `protobuf:"bytes,18,rep,name=scenarios,proto3" json:"scenarios,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -217,6 +221,34 @@ func (x *Task) GetDealCount() int64 {
 		return x.DealCount
 	}
 	return 0
+}
+
+func (x *Task) GetStorageMode() string {
+	if x != nil {
+		return x.StorageMode
+	}
+	return ""
+}
+
+func (x *Task) GetResultBucket() string {
+	if x != nil {
+		return x.ResultBucket
+	}
+	return ""
+}
+
+func (x *Task) GetModelRevision() string {
+	if x != nil {
+		return x.ModelRevision
+	}
+	return ""
+}
+
+func (x *Task) GetScenarios() []string {
+	if x != nil {
+		return x.Scenarios
+	}
+	return nil
 }
 
 // At least one of version_id and etag must be present.
@@ -433,6 +465,7 @@ func (x *TaskProgress) GetProcessedDeals() int64 {
 // The committed PostgreSQL marker is checked separately by Control Plane.
 type TaskSucceeded struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
+	Manifest      *ResultObject          `protobuf:"bytes,1,opt,name=manifest,proto3" json:"manifest,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -467,6 +500,201 @@ func (*TaskSucceeded) Descriptor() ([]byte, []int) {
 	return file_zimmes_cashflow_v3_cashflow_proto_rawDescGZIP(), []int{4}
 }
 
+func (x *TaskSucceeded) GetManifest() *ResultObject {
+	if x != nil {
+		return x.Manifest
+	}
+	return nil
+}
+
+type ResultObject struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Key           string                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	Version       string                 `protobuf:"bytes,2,opt,name=version,proto3" json:"version,omitempty"`
+	Sha256        string                 `protobuf:"bytes,3,opt,name=sha256,proto3" json:"sha256,omitempty"`
+	Size          int64                  `protobuf:"varint,4,opt,name=size,proto3" json:"size,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResultObject) Reset() {
+	*x = ResultObject{}
+	mi := &file_zimmes_cashflow_v3_cashflow_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResultObject) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResultObject) ProtoMessage() {}
+
+func (x *ResultObject) ProtoReflect() protoreflect.Message {
+	mi := &file_zimmes_cashflow_v3_cashflow_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResultObject.ProtoReflect.Descriptor instead.
+func (*ResultObject) Descriptor() ([]byte, []int) {
+	return file_zimmes_cashflow_v3_cashflow_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *ResultObject) GetKey() string {
+	if x != nil {
+		return x.Key
+	}
+	return ""
+}
+
+func (x *ResultObject) GetVersion() string {
+	if x != nil {
+		return x.Version
+	}
+	return ""
+}
+
+func (x *ResultObject) GetSha256() string {
+	if x != nil {
+		return x.Sha256
+	}
+	return ""
+}
+
+func (x *ResultObject) GetSize() int64 {
+	if x != nil {
+		return x.Size
+	}
+	return 0
+}
+
+type ResultPair struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Cashflow      *ResultObject          `protobuf:"bytes,1,opt,name=cashflow,proto3" json:"cashflow,omitempty"`
+	Valuation     *ResultObject          `protobuf:"bytes,2,opt,name=valuation,proto3" json:"valuation,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResultPair) Reset() {
+	*x = ResultPair{}
+	mi := &file_zimmes_cashflow_v3_cashflow_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResultPair) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResultPair) ProtoMessage() {}
+
+func (x *ResultPair) ProtoReflect() protoreflect.Message {
+	mi := &file_zimmes_cashflow_v3_cashflow_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResultPair.ProtoReflect.Descriptor instead.
+func (*ResultPair) Descriptor() ([]byte, []int) {
+	return file_zimmes_cashflow_v3_cashflow_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *ResultPair) GetCashflow() *ResultObject {
+	if x != nil {
+		return x.Cashflow
+	}
+	return nil
+}
+
+func (x *ResultPair) GetValuation() *ResultObject {
+	if x != nil {
+		return x.Valuation
+	}
+	return nil
+}
+
+type ResultManifest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Input         *Task                  `protobuf:"bytes,1,opt,name=input,proto3" json:"input,omitempty"`
+	Parts         []*ResultPair          `protobuf:"bytes,2,rep,name=parts,proto3" json:"parts,omitempty"`
+	Deals         int64                  `protobuf:"varint,3,opt,name=deals,proto3" json:"deals,omitempty"`
+	SchemaVersion uint32                 `protobuf:"varint,4,opt,name=schema_version,json=schemaVersion,proto3" json:"schema_version,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResultManifest) Reset() {
+	*x = ResultManifest{}
+	mi := &file_zimmes_cashflow_v3_cashflow_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResultManifest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResultManifest) ProtoMessage() {}
+
+func (x *ResultManifest) ProtoReflect() protoreflect.Message {
+	mi := &file_zimmes_cashflow_v3_cashflow_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResultManifest.ProtoReflect.Descriptor instead.
+func (*ResultManifest) Descriptor() ([]byte, []int) {
+	return file_zimmes_cashflow_v3_cashflow_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *ResultManifest) GetInput() *Task {
+	if x != nil {
+		return x.Input
+	}
+	return nil
+}
+
+func (x *ResultManifest) GetParts() []*ResultPair {
+	if x != nil {
+		return x.Parts
+	}
+	return nil
+}
+
+func (x *ResultManifest) GetDeals() int64 {
+	if x != nil {
+		return x.Deals
+	}
+	return 0
+}
+
+func (x *ResultManifest) GetSchemaVersion() uint32 {
+	if x != nil {
+		return x.SchemaVersion
+	}
+	return 0
+}
+
 type TaskFailed struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Code          ErrorCode              `protobuf:"varint,1,opt,name=code,proto3,enum=zimmes.cashflow.v3.ErrorCode" json:"code,omitempty"`
@@ -477,7 +705,7 @@ type TaskFailed struct {
 
 func (x *TaskFailed) Reset() {
 	*x = TaskFailed{}
-	mi := &file_zimmes_cashflow_v3_cashflow_proto_msgTypes[5]
+	mi := &file_zimmes_cashflow_v3_cashflow_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -489,7 +717,7 @@ func (x *TaskFailed) String() string {
 func (*TaskFailed) ProtoMessage() {}
 
 func (x *TaskFailed) ProtoReflect() protoreflect.Message {
-	mi := &file_zimmes_cashflow_v3_cashflow_proto_msgTypes[5]
+	mi := &file_zimmes_cashflow_v3_cashflow_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -502,7 +730,7 @@ func (x *TaskFailed) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TaskFailed.ProtoReflect.Descriptor instead.
 func (*TaskFailed) Descriptor() ([]byte, []int) {
-	return file_zimmes_cashflow_v3_cashflow_proto_rawDescGZIP(), []int{5}
+	return file_zimmes_cashflow_v3_cashflow_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *TaskFailed) GetCode() ErrorCode {
@@ -523,7 +751,7 @@ var File_zimmes_cashflow_v3_cashflow_proto protoreflect.FileDescriptor
 
 const file_zimmes_cashflow_v3_cashflow_proto_rawDesc = "" +
 	"\n" +
-	"!zimmes/cashflow/v3/cashflow.proto\x12\x12zimmes.cashflow.v3\"\xa3\x04\n" +
+	"!zimmes/cashflow/v3/cashflow.proto\x12\x12zimmes.cashflow.v3\"\xb0\x05\n" +
 	"\x04Task\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x15\n" +
 	"\x06run_id\x18\x02 \x01(\tR\x05runId\x12\x19\n" +
@@ -542,7 +770,11 @@ const file_zimmes_cashflow_v3_cashflow_proto_rawDesc = "" +
 	"\x0ffirst_row_group\x18\f \x01(\x03H\x00R\rfirstRowGroup\x88\x01\x01\x12&\n" +
 	"\x0frow_group_count\x18\r \x01(\x03R\rrowGroupCount\x12\x1d\n" +
 	"\n" +
-	"deal_count\x18\x0e \x01(\x03R\tdealCountB\x12\n" +
+	"deal_count\x18\x0e \x01(\x03R\tdealCount\x12!\n" +
+	"\fstorage_mode\x18\x0f \x01(\tR\vstorageMode\x12#\n" +
+	"\rresult_bucket\x18\x10 \x01(\tR\fresultBucket\x12%\n" +
+	"\x0emodel_revision\x18\x11 \x01(\tR\rmodelRevision\x12\x1c\n" +
+	"\tscenarios\x18\x12 \x03(\tR\tscenariosB\x12\n" +
 	"\x10_first_row_group\"U\n" +
 	"\x0eObjectRevision\x12\x10\n" +
 	"\x03uri\x18\x01 \x01(\tR\x03uri\x12\x1d\n" +
@@ -557,8 +789,23 @@ const file_zimmes_cashflow_v3_cashflow_proto_rawDesc = "" +
 	"\apayload\"P\n" +
 	"\fTaskProgress\x12,\n" +
 	"\x0fprocessed_deals\x18\x01 \x01(\x03H\x00R\x0eprocessedDeals\x88\x01\x01B\x12\n" +
-	"\x10_processed_deals\"\x0f\n" +
-	"\rTaskSucceeded\"Y\n" +
+	"\x10_processed_deals\"M\n" +
+	"\rTaskSucceeded\x12<\n" +
+	"\bmanifest\x18\x01 \x01(\v2 .zimmes.cashflow.v3.ResultObjectR\bmanifest\"f\n" +
+	"\fResultObject\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x18\n" +
+	"\aversion\x18\x02 \x01(\tR\aversion\x12\x16\n" +
+	"\x06sha256\x18\x03 \x01(\tR\x06sha256\x12\x12\n" +
+	"\x04size\x18\x04 \x01(\x03R\x04size\"\x8a\x01\n" +
+	"\n" +
+	"ResultPair\x12<\n" +
+	"\bcashflow\x18\x01 \x01(\v2 .zimmes.cashflow.v3.ResultObjectR\bcashflow\x12>\n" +
+	"\tvaluation\x18\x02 \x01(\v2 .zimmes.cashflow.v3.ResultObjectR\tvaluation\"\xb3\x01\n" +
+	"\x0eResultManifest\x12.\n" +
+	"\x05input\x18\x01 \x01(\v2\x18.zimmes.cashflow.v3.TaskR\x05input\x124\n" +
+	"\x05parts\x18\x02 \x03(\v2\x1e.zimmes.cashflow.v3.ResultPairR\x05parts\x12\x14\n" +
+	"\x05deals\x18\x03 \x01(\x03R\x05deals\x12%\n" +
+	"\x0eschema_version\x18\x04 \x01(\rR\rschemaVersion\"Y\n" +
 	"\n" +
 	"TaskFailed\x121\n" +
 	"\x04code\x18\x01 \x01(\x0e2\x1d.zimmes.cashflow.v3.ErrorCodeR\x04code\x12\x18\n" +
@@ -581,7 +828,7 @@ func file_zimmes_cashflow_v3_cashflow_proto_rawDescGZIP() []byte {
 }
 
 var file_zimmes_cashflow_v3_cashflow_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_zimmes_cashflow_v3_cashflow_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
+var file_zimmes_cashflow_v3_cashflow_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_zimmes_cashflow_v3_cashflow_proto_goTypes = []any{
 	(ErrorCode)(0),         // 0: zimmes.cashflow.v3.ErrorCode
 	(*Task)(nil),           // 1: zimmes.cashflow.v3.Task
@@ -589,20 +836,28 @@ var file_zimmes_cashflow_v3_cashflow_proto_goTypes = []any{
 	(*WorkerEvent)(nil),    // 3: zimmes.cashflow.v3.WorkerEvent
 	(*TaskProgress)(nil),   // 4: zimmes.cashflow.v3.TaskProgress
 	(*TaskSucceeded)(nil),  // 5: zimmes.cashflow.v3.TaskSucceeded
-	(*TaskFailed)(nil),     // 6: zimmes.cashflow.v3.TaskFailed
+	(*ResultObject)(nil),   // 6: zimmes.cashflow.v3.ResultObject
+	(*ResultPair)(nil),     // 7: zimmes.cashflow.v3.ResultPair
+	(*ResultManifest)(nil), // 8: zimmes.cashflow.v3.ResultManifest
+	(*TaskFailed)(nil),     // 9: zimmes.cashflow.v3.TaskFailed
 }
 var file_zimmes_cashflow_v3_cashflow_proto_depIdxs = []int32{
-	2, // 0: zimmes.cashflow.v3.Task.source:type_name -> zimmes.cashflow.v3.ObjectRevision
-	2, // 1: zimmes.cashflow.v3.Task.curves:type_name -> zimmes.cashflow.v3.ObjectRevision
-	4, // 2: zimmes.cashflow.v3.WorkerEvent.progress:type_name -> zimmes.cashflow.v3.TaskProgress
-	5, // 3: zimmes.cashflow.v3.WorkerEvent.success:type_name -> zimmes.cashflow.v3.TaskSucceeded
-	6, // 4: zimmes.cashflow.v3.WorkerEvent.failure:type_name -> zimmes.cashflow.v3.TaskFailed
-	0, // 5: zimmes.cashflow.v3.TaskFailed.code:type_name -> zimmes.cashflow.v3.ErrorCode
-	6, // [6:6] is the sub-list for method output_type
-	6, // [6:6] is the sub-list for method input_type
-	6, // [6:6] is the sub-list for extension type_name
-	6, // [6:6] is the sub-list for extension extendee
-	0, // [0:6] is the sub-list for field type_name
+	2,  // 0: zimmes.cashflow.v3.Task.source:type_name -> zimmes.cashflow.v3.ObjectRevision
+	2,  // 1: zimmes.cashflow.v3.Task.curves:type_name -> zimmes.cashflow.v3.ObjectRevision
+	4,  // 2: zimmes.cashflow.v3.WorkerEvent.progress:type_name -> zimmes.cashflow.v3.TaskProgress
+	5,  // 3: zimmes.cashflow.v3.WorkerEvent.success:type_name -> zimmes.cashflow.v3.TaskSucceeded
+	9,  // 4: zimmes.cashflow.v3.WorkerEvent.failure:type_name -> zimmes.cashflow.v3.TaskFailed
+	6,  // 5: zimmes.cashflow.v3.TaskSucceeded.manifest:type_name -> zimmes.cashflow.v3.ResultObject
+	6,  // 6: zimmes.cashflow.v3.ResultPair.cashflow:type_name -> zimmes.cashflow.v3.ResultObject
+	6,  // 7: zimmes.cashflow.v3.ResultPair.valuation:type_name -> zimmes.cashflow.v3.ResultObject
+	1,  // 8: zimmes.cashflow.v3.ResultManifest.input:type_name -> zimmes.cashflow.v3.Task
+	7,  // 9: zimmes.cashflow.v3.ResultManifest.parts:type_name -> zimmes.cashflow.v3.ResultPair
+	0,  // 10: zimmes.cashflow.v3.TaskFailed.code:type_name -> zimmes.cashflow.v3.ErrorCode
+	11, // [11:11] is the sub-list for method output_type
+	11, // [11:11] is the sub-list for method input_type
+	11, // [11:11] is the sub-list for extension type_name
+	11, // [11:11] is the sub-list for extension extendee
+	0,  // [0:11] is the sub-list for field type_name
 }
 
 func init() { file_zimmes_cashflow_v3_cashflow_proto_init() }
@@ -623,7 +878,7 @@ func file_zimmes_cashflow_v3_cashflow_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_zimmes_cashflow_v3_cashflow_proto_rawDesc), len(file_zimmes_cashflow_v3_cashflow_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   6,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

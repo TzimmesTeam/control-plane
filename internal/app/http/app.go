@@ -23,6 +23,9 @@ func New(log *slog.Logger, cfg config.HTTP, routes Routes, checks map[string]Rea
 	engine.Use(func(c *gin.Context) {
 		defer func() {
 			if value := recover(); value != nil {
+				if cause, ok := value.(error); ok && errors.Is(cause, http.ErrAbortHandler) {
+					panic(value)
+				}
 				log.Error("HTTP panic", "panic", value)
 				c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
 			}

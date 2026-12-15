@@ -16,6 +16,32 @@ func (s *Service) HandleResult(ctx context.Context, event *events.Result) error 
 	if _, err := uuid.Parse(event.TaskID); err != nil {
 		return fmt.Errorf("%w: invalid task_id", models.ErrInvalid)
 	}
+	if event.Status == "success" && event.Manifest != nil {
+		delivery, err := s.repo.GetTask(ctx, event.TaskID)
+		if errors.Is(err, models.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if delivery.State == "done" {
+			return nil
+		}
+		run, err := s.repo.GetRun(ctx, delivery.Task.RunID)
+		if err != nil || run.State != models.Running {
+			return err
+		}
+		if !run.Native || s.cfg.Verify == nil {
+			return models.ErrInvalid
+		}
+		verified, err := s.cfg.Verify(ctx, run, &delivery.Task, event.Manifest)
+		if err != nil {
+			return err
+		}
+		copyEvent := *event
+		copyEvent.Manifest = verified
+		event = &copyEvent
+	}
 	if event.Status == "progress" {
 		if err := validateProgress(event); err != nil {
 			return err
@@ -35,7 +61,8 @@ func (s *Service) expire(ctx context.Context, id string) error {
 	return s.transition(ctx, &events.Result{TaskID: id, Status: "error", Error: "worker deadline exceeded"}, true)
 }
 func (s *Service) transition(ctx context.Context, event *events.Result, expired bool) error {
-	return s.repo.WithinTx(ctx, func(ctx context.Context) error {
+	var accepted *models.Task
+	err := s.repo.WithinTx(ctx, func(ctx context.Context) error {
 		delivery, err := s.repo.GetTask(ctx, event.TaskID)
 		if errors.Is(err, models.ErrNotFound) {
 			return nil
@@ -60,22 +87,33 @@ func (s *Service) transition(ctx context.Context, event *events.Result, expired 
 		if event.Status == "progress" {
 			return s.recordProgress(ctx, event, &delivery.Task)
 		}
-		return s.finishCurrentTask(ctx, run, &delivery.Task, event)
+		if delivery.Task.Stage != models.Cashflow {
+			return nil
+		}
+		batch, err := s.repo.GetBatch(ctx, run.ID, delivery.Task.BatchID)
+		if err != nil {
+			return err
+		}
+		if batch.TaskID != delivery.Task.ID || batch.Stage != delivery.Task.Stage {
+			return nil
+		}
+		if event.Manifest != nil && event.Status == "success" {
+			accepted = &delivery.Task
+		}
+		return s.finishCurrentTask(ctx, run, batch, &delivery.Task, event)
 	})
+	if err == nil && accepted != nil {
+		s.logTiming("accepted_s3", accepted)
+	}
+	return err
 }
 
-func (s *Service) finishCurrentTask(ctx context.Context, run *models.Run, task *models.Task, event *events.Result) error {
-	if task.Stage != models.Cashflow {
-		return nil
-	}
-	batch, err := s.repo.GetBatch(ctx, run.ID, task.BatchID)
-	if err != nil {
-		return err
-	}
-	if batch.TaskID != task.ID || batch.Stage != task.Stage {
-		return nil
-	}
+func (s *Service) finishCurrentTask(ctx context.Context, run *models.Run, batch *models.Batch, task *models.Task, event *events.Result) error {
 	if event.Status == "success" {
+		if run.Native != (event.Manifest != nil) {
+			return models.ErrInvalid
+		}
+		batch.Manifest = event.Manifest
 		if err := s.repo.AcceptAttempt(ctx, batch); err != nil {
 			return err
 		}
@@ -100,6 +138,11 @@ func (s *Service) applyResult(ctx context.Context, run *models.Run, batch *model
 		return err
 	}
 	if remaining == 0 {
+		if run.ReportBucket != "" {
+			run.State = models.Reporting
+			run.ResultsReady = false
+			return s.repo.SaveRun(ctx, run)
+		}
 		run.State = models.Succeeded
 		run.ResultsReady = true
 		run.Error = ""

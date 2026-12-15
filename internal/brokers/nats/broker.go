@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	taskSuffix  = ".cashflow.v3.tasks"
-	eventSuffix = ".cashflow.v3.events"
+	nativeSuffix = ".cashflow.v3.s3tasks"
+	taskSuffix   = ".cashflow.v3.tasks"
+	eventSuffix  = ".cashflow.v3.events"
 )
 
 type EventHandler interface {
@@ -47,7 +48,7 @@ func New(ctx context.Context, url, stream, prefix string, log *slog.Logger) (*Br
 		nc.Close()
 		return nil, err
 	}
-	_, err = js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{Name: stream, Subjects: []string{prefix + taskSuffix, prefix + eventSuffix}, Retention: jetstream.WorkQueuePolicy, Storage: jetstream.FileStorage, Duplicates: 10 * time.Minute})
+	_, err = js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{Name: stream, Subjects: []string{prefix + taskSuffix, prefix + nativeSuffix, prefix + eventSuffix}, Retention: jetstream.WorkQueuePolicy, Storage: jetstream.FileStorage, Duplicates: 10 * time.Minute})
 	if err != nil {
 		nc.Close()
 		return nil, err
@@ -59,7 +60,11 @@ func (b *Broker) PublishTask(ctx context.Context, value *models.Task) error {
 	if err != nil {
 		return err
 	}
-	_, err = b.js.Publish(ctx, b.prefix+taskSuffix, data, jetstream.WithMsgID(value.ID))
+	suffix := taskSuffix
+	if value.ResultBucket != "" {
+		suffix = nativeSuffix
+	}
+	_, err = b.js.Publish(ctx, b.prefix+suffix, data, jetstream.WithMsgID(value.ID))
 	return err
 }
 func (b *Broker) Ping(ctx context.Context) error {
@@ -84,9 +89,10 @@ func (b *Broker) Start(ctx, consumerCtx context.Context, handler EventHandler) e
 	if err != nil {
 		return err
 	}
+	// A large pull can reserve all 32 pending messages for one replica.
 	consumption, err := consumer.Consume(func(msg jetstream.Msg) {
 		b.handleMessage(consumerCtx, handler, msg)
-	})
+	}, jetstream.PullMaxMessages(4))
 	if err != nil {
 		return err
 	}

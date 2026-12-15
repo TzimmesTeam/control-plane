@@ -139,6 +139,11 @@ func (r *Repository) LockRun(ctx context.Context, id string) (*models.Run, error
 	return readJSON[models.Run](r.q(ctx).QueryRowContext(ctx, `SELECT body FROM cp_runs WHERE id=$1 FOR UPDATE`, parsed.String()))
 }
 func (r *Repository) SaveRun(ctx context.Context, run *models.Run) error {
+	if run.State == models.Reporting {
+		if _, err := r.q(ctx).ExecContext(ctx, "INSERT INTO cp_reports(run_id) VALUES($1) ON CONFLICT DO NOTHING", run.ID); err != nil {
+			return err
+		}
+	}
 	run.UpdatedAt = time.Now().UTC()
 	body, err := json.Marshal(run)
 	if err != nil {

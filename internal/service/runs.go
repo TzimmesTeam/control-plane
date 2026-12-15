@@ -89,6 +89,10 @@ func (s *Service) saveInput(ctx context.Context, in *CreateRunInput, ready bool)
 			}
 			return nil
 		}
+		if run.ReportBucket == "" {
+			run.ReportBucket = s.cfg.ReportBucket
+			run.Native = s.cfg.Native
+		}
 		if err := s.prepareWaitingRun(run, ready, in.Empty); err != nil {
 			return err
 		}

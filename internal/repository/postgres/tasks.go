@@ -45,6 +45,10 @@ func (r *Repository) AcceptAttempt(ctx context.Context, batch *models.Batch) err
 	if !ok {
 		return errors.New("accept attempt requires the run transaction")
 	}
+	if batch.Manifest != nil {
+		_, err := tx.ExecContext(ctx, "INSERT INTO cp_accepted_attempts(run_id,batch_id,task_id) VALUES($1,$2,$3)", batch.RunID, batch.ID, batch.TaskID)
+		return err
+	}
 	result, err := tx.ExecContext(ctx, `INSERT INTO cp_accepted_attempts(run_id,batch_id,task_id)
  SELECT run_id,batch_id,task_id FROM worker_results.completed_attempts
  WHERE run_id=$1 AND batch_id=$2 AND task_id=$3 AND deal_count=$4`,
