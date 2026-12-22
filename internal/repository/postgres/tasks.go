@@ -23,7 +23,9 @@ func (r *Repository) GetTask(ctx context.Context, id string) (*models.Delivery, 
 	var result models.Delivery
 	var raw []byte
 	var lease sql.NullTime
-	err := r.q(ctx).QueryRowContext(ctx, `SELECT payload,state,lease_until,coalesce(lease_until<=clock_timestamp(),false) FROM cp_tasks WHERE id=$1`, id).Scan(&raw, &result.State, &lease, &result.Expired)
+	err := r.q(ctx).QueryRowContext(ctx, `SELECT payload-'verification',state,lease_until,
+ coalesce(lease_until<=clock_timestamp(),false),payload ? 'verification'
+ FROM cp_tasks WHERE id=$1`, id).Scan(&raw, &result.State, &lease, &result.Expired, &result.Verifying)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, models.ErrNotFound
 	}
@@ -86,11 +88,13 @@ func (r *Repository) ReleaseTask(ctx context.Context, id string) error {
 func (r *Repository) RecordProgress(ctx context.Context, id string, processed int64, ttl time.Duration) error {
 	_, err := r.q(ctx).ExecContext(ctx, `UPDATE cp_tasks SET state='sent',processed_deals=$2,
  lease_until=clock_timestamp()+$3::double precision*interval '1 second'
- WHERE id=$1 AND state IN ('publishing','sent') AND (processed_deals IS NULL OR processed_deals<$2)`, id, processed, ttl.Seconds())
+ WHERE id=$1 AND state IN ('publishing','sent') AND NOT (payload ? 'verification')
+ AND (processed_deals IS NULL OR processed_deals<$2)`, id, processed, ttl.Seconds())
 	return err
 }
 func (r *Repository) ExpiredTasks(ctx context.Context, limit int) ([]models.Task, error) {
 	return listJSON[models.Task](ctx, r.q(ctx), `SELECT t.payload FROM cp_tasks t JOIN cp_runs r ON r.id=t.run_id
- WHERE t.state='sent' AND t.lease_until<=statement_timestamp() AND r.body->>'state'='running'
+ WHERE t.state='sent' AND NOT (t.payload ? 'verification')
+ AND t.lease_until<=statement_timestamp() AND r.body->>'state'='running'
  ORDER BY t.lease_until,t.id LIMIT $1`, limit)
 }

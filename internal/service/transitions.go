@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
 
@@ -16,10 +15,6 @@ import (
 func (s *Service) HandleResult(ctx context.Context, event *events.Result) error {
 	if _, err := uuid.Parse(event.TaskID); err != nil {
 		return fmt.Errorf("%w: invalid task_id", models.ErrInvalid)
-	}
-	if event.Status == "success" && event.Manifest != nil {
-		return s.acceptManifest(ctx, event)
-
 	}
 	if event.Status == "progress" {
 		if err := validateProgress(event); err != nil {
@@ -40,16 +35,9 @@ func (s *Service) expire(ctx context.Context, id string) error {
 	return s.transition(ctx, &events.Result{TaskID: id, Status: "error", Error: "worker deadline exceeded"}, true)
 }
 func (s *Service) transition(ctx context.Context, event *events.Result, expired bool) error {
-	start := time.Now()
-	var accepted *models.Task
-	err := s.repo.WithinTx(ctx, func(ctx context.Context) error {
-		return s.applyTransition(ctx, event, expired, &accepted)
+	return s.repo.WithinTx(ctx, func(ctx context.Context) error {
+		return s.applyTransition(ctx, event, expired)
 	})
-	if err == nil && accepted != nil {
-		s.logTiming("accepted_s3", accepted)
-		s.log.Info("accept_tx", "run_id", accepted.RunID, "task_id", accepted.ID, "tx_us", time.Since(start).Microseconds())
-	}
-	return err
 }
 
 func (s *Service) finishCurrentTask(ctx context.Context, run *models.Run, batch *models.Batch, task *models.Task, event *events.Result) error {
@@ -132,41 +120,12 @@ func (s *Service) recordProgress(ctx context.Context, event *events.Result, task
 	return s.repo.RecordProgress(ctx, event.TaskID, *event.Processed, 2*s.cfg.LeaseTTL)
 }
 
-func (s *Service) acceptManifest(ctx context.Context, event *events.Result) error {
-	delivery, err := s.repo.GetTask(ctx, event.TaskID)
-	if errors.Is(err, models.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if delivery.State == "done" {
-		return nil
-	}
-	run, err := s.repo.GetRun(ctx, delivery.Task.RunID)
-	if err != nil || run.State != models.Running {
-		return err
-	}
-	if !run.Native || s.cfg.Verify == nil {
-		return models.ErrInvalid
-	}
-	started := time.Now()
-	verified, err := s.cfg.Verify(ctx, run, &delivery.Task, event.Manifest)
-	if err != nil {
-		return err
-	}
-	s.log.Info("verify_s3", "run_id", run.ID, "task_id", event.TaskID, "verify_us", time.Since(started).Microseconds())
-	copyEvent := *event
-	copyEvent.Manifest = verified
-	return s.transition(ctx, &copyEvent, false)
-}
-
-func (s *Service) applyTransition(ctx context.Context, event *events.Result, expired bool, accepted **models.Task) error {
+func (s *Service) applyTransition(ctx context.Context, event *events.Result, expired bool) error {
 	run, delivery, err := s.lockDelivery(ctx, event.TaskID)
 	if err != nil || delivery == nil {
 		return err
 	}
-	if run.State != models.Running || delivery.State == "done" {
+	if run.State != models.Running || delivery.State == "done" || delivery.Verifying {
 		return nil
 	}
 	if expired && (delivery.State != "sent" || !delivery.Expired) {
@@ -185,10 +144,17 @@ func (s *Service) applyTransition(ctx context.Context, event *events.Result, exp
 	if batch.TaskID != delivery.Task.ID || batch.Stage != delivery.Task.Stage {
 		return nil
 	}
-	if event.Manifest != nil && event.Status == "success" {
-		*accepted = &delivery.Task
+	return s.handleCurrentResult(ctx, run, batch, &delivery.Task, event)
+}
+
+func (s *Service) handleCurrentResult(ctx context.Context, run *models.Run, batch *models.Batch, task *models.Task, event *events.Result) error {
+	if event.Status == "success" && event.Manifest != nil {
+		if !run.Native || s.cfg.Verify == nil {
+			return models.ErrInvalid
+		}
+		return s.repo.EnqueueVerification(ctx, task.ID, event.Manifest)
 	}
-	return s.finishCurrentTask(ctx, run, batch, &delivery.Task, event)
+	return s.finishCurrentTask(ctx, run, batch, task, event)
 }
 
 func (s *Service) lockDelivery(ctx context.Context, taskID string) (*models.Run, *models.Delivery, error) {

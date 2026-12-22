@@ -6,13 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"math/big"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/parquet-go/parquet-go"
 	"google.golang.org/protobuf/proto"
 
@@ -44,7 +42,7 @@ type identity struct {
 
 var uploadName = regexp.MustCompile("^[0-9a-f]{32}/manifest[.]pb$")
 
-func readPart[Row any](ctx context.Context, worker *Reporter, run *models.Run, obj *pb.ResultObject, key string, limit int64) ([]Row, error) {
+func readPart[Row any](ctx context.Context, worker *Reporter, run *models.Run, obj *pb.ResultObject, key string, limit int64) (rows []Row, err error) {
 	if obj == nil || obj.Key != key || obj.Size <= 0 || obj.Size > 32<<20 {
 		return nil, models.ErrInvalid
 	}
@@ -52,67 +50,22 @@ func readPart[Row any](ctx context.Context, worker *Reporter, run *models.Run, o
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if cause := recover(); cause != nil {
+			rows = nil
+			err = fmt.Errorf("%w: invalid result Parquet: %v", models.ErrInvalid, cause)
+		}
+	}()
 	reader := bytes.NewReader(data)
 	file, err := parquet.OpenFile(reader, int64(len(data)))
 	if err != nil || file.NumRows() < 0 || file.NumRows() > limit {
 		return nil, fmt.Errorf("%w: invalid parquet count", models.ErrInvalid)
 	}
-	return parquet.Read[Row](reader, int64(len(data)))
-}
-
-func (worker *Reporter) Verify(ctx context.Context, run *models.Run, task *models.Task, pointer *models.ReportObject) (*models.ReportObject, error) {
-	raw, err := worker.readManifest(ctx, run, task, pointer)
+	rows, err = parquet.Read[Row](reader, int64(len(data)))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: read result Parquet: %w", models.ErrInvalid, err)
 	}
-	batch := models.Batch{ID: task.BatchID, TaskID: task.ID, DealCount: task.DealCount, FirstRowGroup: task.FirstRowGroup, RowGroupCount: task.RowGroupCount}
-	currencies, err := worker.Store.Currencies(ctx, run, &batch)
-	if err != nil {
-		return nil, err
-	}
-	reportDate, err := time.Parse(time.DateOnly, run.ReportDate)
-	if err != nil {
-		return nil, err
-	}
-	result := Manifest{Schema: 1, Source: pointer, Summary: Summary{RunID: run.ID, Deals: task.DealCount}}
-	values := totals{}
-	owner := uuid.NewString()
-	path := strings.TrimSuffix(pointer.Key, "manifest.pb")
-	for index, pair := range raw.Parts {
-		name := path + strconv.Itoa(index)
-		flows, readErr := readPart[flow](ctx, worker, run, pair.Cashflow, name+"-cf.parquet", 100000)
-		if readErr != nil {
-			return nil, readErr
-		}
-		prices, readErr := readPart[price](ctx, worker, run, pair.Valuation, name+"-pv.parquet", int64(len(flows)*len(task.Scenarios)))
-		if readErr != nil {
-			return nil, readErr
-		}
-		emit, flush := worker.pageWriter(ctx, run, &batch, owner, &result, values)
-		if err = join(flows, prices, task.Scenarios, currencies, reportDate, emit); err != nil {
-			return nil, err
-		}
-		if err = flush(); err != nil {
-			return nil, err
-		}
-	}
-	if len(currencies) != 0 {
-		return nil, fmt.Errorf("%w: missing deals", models.ErrInvalid)
-	}
-	result.Summary.Totals, err = values.reduce()
-	if err != nil {
-		return nil, err
-	}
-	data, err := json.Marshal(result)
-	if err != nil {
-		return nil, err
-	}
-	ref, err := worker.Store.PutReport(ctx, run, owner+"/accepted.json", data)
-	if err != nil {
-		return nil, err
-	}
-	_, err = worker.Store.ReadReport(ctx, run, ref)
-	return &ref, err
+	return rows, nil
 }
 
 func join(flows []flow, prices []price, scenarios []string, currencies map[int64]string, reportDate time.Time, emit func(Payment) error) error {
@@ -167,17 +120,7 @@ func (worker *Reporter) merge(ctx context.Context, run *models.Run, batch *model
 		manifest.Parts = append(manifest.Parts, part)
 		manifest.Summary.Rows += int64(part.Rows)
 	}
-	for _, total := range accepted.Summary.Totals {
-		amount, ok := new(big.Rat).SetString(total.NPV)
-		if !ok {
-			return models.ErrInvalid
-		}
-		if values[total.Dimension] == nil {
-			values[total.Dimension] = new(big.Rat)
-		}
-		values[total.Dimension].Add(values[total.Dimension], amount)
-	}
-	return nil
+	return values.merge(accepted.Summary.Totals)
 }
 
 func indexPrices(prices []price) (map[identity]float64, error) {

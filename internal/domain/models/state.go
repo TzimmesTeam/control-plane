@@ -6,10 +6,11 @@ import (
 )
 
 var (
-	ErrNotFound         = errors.New("not found")
-	ErrPreparedNotFound = errors.New("prepared object not found")
-	ErrConflict         = errors.New("snapshot already registered with different parameters")
-	ErrInvalid          = errors.New("invalid input")
+	ErrVerificationClaimLost = errors.New("verification claim lost")
+	ErrNotFound              = errors.New("not found")
+	ErrPreparedNotFound      = errors.New("prepared object not found")
+	ErrConflict              = errors.New("snapshot already registered with different parameters")
+	ErrInvalid               = errors.New("invalid input")
 )
 
 type State string
@@ -115,4 +116,16 @@ type Delivery struct {
 	State      string
 	LeaseUntil time.Time
 	Expired    bool
+	Verifying  bool
+}
+
+type VerificationJob struct {
+	Task         Task         `json:"task"`
+	Verification Verification `json:"verification"`
+}
+
+type Verification struct {
+	Source ReportObject            `json:"source"`
+	Owner  string                  `json:"owner"`
+	Parts  map[string]ReportObject `json:"parts"`
 }

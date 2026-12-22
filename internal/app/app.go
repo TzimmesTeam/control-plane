@@ -83,7 +83,10 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 	if cfg.Native && cfg.ReportBucket == "" {
 		return nil, errors.New("native S3 requires a report bucket")
 	}
-	reader := &report.Reporter{Repo: repo, Store: store, Log: log, Analytics: cfg.Analytics, Password: cfg.AnalyticsPassword}
+	reader := &report.Reporter{
+		Repo: repo, Store: store, Log: log, Analytics: cfg.Analytics, Password: cfg.AnalyticsPassword,
+		VerifyParallelism: cfg.Run.VerifyParallelism,
+	}
 	svc, err := service.NewService(log, repo, store, curveClient, messaging, &service.Settings{
 		Native: cfg.Native, Verify: reader.Verify,
 		ReportBucket: cfg.ReportBucket,

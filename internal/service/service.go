@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/TzimmesTeam/control-plane/internal/domain/models"
@@ -29,6 +30,11 @@ type Repository interface {
 	MarkSent(context.Context, string, time.Duration) error
 	ReleaseTask(context.Context, string) error
 	ExpiredTasks(context.Context, int) ([]models.Task, error)
+	EnqueueVerification(context.Context, string, *models.ReportObject) error
+	ClaimVerification(context.Context, time.Duration) (*models.VerificationJob, error)
+	RenewVerification(context.Context, *models.VerificationJob, time.Duration) (bool, error)
+	LockVerification(context.Context, *models.VerificationJob) (bool, error)
+	RequeueVerification(context.Context, *models.VerificationJob) error
 }
 type ObjectStore interface {
 	Resolve(context.Context, string) (string, error)
@@ -43,7 +49,7 @@ type Publisher interface {
 }
 type Settings struct {
 	Native             bool
-	Verify             func(context.Context, *models.Run, *models.Task, *models.ReportObject) (*models.ReportObject, error)
+	Verify             func(context.Context, *models.Run, *models.VerificationJob) (*models.ReportObject, error)
 	ReportBucket       string
 	BatchSize          int
 	MaxBatches         int
@@ -89,10 +95,13 @@ func (cfg *Settings) setDefaults() {
 
 func (s *Service) Run(ctx context.Context) {
 	// Source resolution may block for a full planning lease. Keep delivery independent.
-	done := make(chan struct{})
-	go func() { defer close(done); s.poll(ctx, s.plan) }()
+	var workers sync.WaitGroup
+	workers.Go(func() { s.poll(ctx, s.plan) })
+	if s.cfg.Verify != nil {
+		workers.Go(func() { s.poll(ctx, s.verifyNext) })
+	}
 	s.poll(ctx, s.deliver)
-	<-done
+	workers.Wait()
 }
 func (s *Service) poll(ctx context.Context, tick func(context.Context)) {
 	ticker := time.NewTicker(s.cfg.ScanInterval)

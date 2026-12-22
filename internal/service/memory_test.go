@@ -17,10 +17,16 @@ import (
 )
 
 type memoryState struct {
-	Runs     map[string]*models.Run
-	Batches  map[string]*models.Batch
-	Tasks    map[string]*models.Delivery
-	Accepted map[string]string
+	Runs          map[string]*models.Run
+	Batches       map[string]*models.Batch
+	Tasks         map[string]*models.Delivery
+	Accepted      map[string]string
+	Verifications map[string]*memoryVerification
+}
+
+type memoryVerification struct {
+	Job       models.VerificationJob
+	Available time.Time
 }
 type memoryRepo struct {
 	mu            sync.Mutex
@@ -38,7 +44,7 @@ func clone[T any](in T) T {
 }
 func newMemory() *memoryRepo {
 	return &memoryRepo{
-		data:      memoryState{Runs: map[string]*models.Run{}, Batches: map[string]*models.Batch{}, Tasks: map[string]*models.Delivery{}, Accepted: map[string]string{}},
+		data:      memoryState{Runs: map[string]*models.Run{}, Batches: map[string]*models.Batch{}, Tasks: map[string]*models.Delivery{}, Accepted: map[string]string{}, Verifications: map[string]*memoryVerification{}},
 		completed: map[string]int{},
 	}
 }
@@ -145,7 +151,7 @@ func (r *memoryRepo) FinishTask(ctx context.Context, id string) error {
 	return nil
 }
 func (r *memoryRepo) AcceptAttempt(ctx context.Context, batch *models.Batch) error {
-	if r.completed[batch.TaskID] != batch.DealCount {
+	if batch.Manifest == nil && r.completed[batch.TaskID] != batch.DealCount {
 		return errors.New("missing marker for attempt")
 	}
 	if _, exists := r.data.Accepted[batch.ID]; exists {
@@ -192,11 +198,64 @@ func (r *memoryRepo) ReleaseTask(ctx context.Context, id string) error {
 func (r *memoryRepo) ExpiredTasks(ctx context.Context, limit int) ([]models.Task, error) {
 	out := []models.Task{}
 	for _, v := range r.data.Tasks {
-		if v.State == "sent" && time.Now().After(v.LeaseUntil) {
+		if v.State == "sent" && !v.Verifying && time.Now().After(v.LeaseUntil) {
 			out = append(out, clone(v.Task))
 		}
 	}
 	return out, nil
+}
+
+func (r *memoryRepo) EnqueueVerification(_ context.Context, id string, source *models.ReportObject) error {
+	delivery := r.data.Tasks[id]
+	delivery.State = "sent"
+	delivery.LeaseUntil = time.Time{}
+	delivery.Verifying = true
+	r.data.Verifications[id] = &memoryVerification{Job: models.VerificationJob{
+		Task: delivery.Task, Verification: models.Verification{Source: *source},
+	}}
+	return nil
+}
+
+func (r *memoryRepo) ClaimVerification(_ context.Context, lease time.Duration) (*models.VerificationJob, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for id, entry := range r.data.Verifications {
+		run := r.data.Runs[entry.Job.Task.RunID]
+		if r.data.Tasks[id].State == "sent" && run.State == models.Running && !entry.Available.After(time.Now()) {
+			entry.Available = time.Now().Add(lease)
+			entry.Job.Verification.Owner = uuid.NewString()
+			return clone(&entry.Job), nil
+		}
+	}
+	return nil, nil
+}
+
+func (r *memoryRepo) RenewVerification(ctx context.Context, job *models.VerificationJob, lease time.Duration) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	owned, err := r.LockVerification(ctx, job)
+	if owned {
+		r.data.Verifications[job.Task.ID].Available = time.Now().Add(lease)
+	}
+	return owned, err
+}
+
+func (r *memoryRepo) LockVerification(_ context.Context, job *models.VerificationJob) (bool, error) {
+	entry := r.data.Verifications[job.Task.ID]
+	return entry != nil && r.data.Tasks[job.Task.ID].State == "sent" &&
+		entry.Job.Verification.Owner == job.Verification.Owner && entry.Available.After(time.Now()), nil
+}
+
+func (r *memoryRepo) RequeueVerification(ctx context.Context, job *models.VerificationJob) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	owned, err := r.LockVerification(ctx, job)
+	if owned {
+		entry := r.data.Verifications[job.Task.ID]
+		entry.Job.Verification.Owner = ""
+		entry.Available = time.Now()
+	}
+	return err
 }
 
 type fakeStore struct {

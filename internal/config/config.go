@@ -43,6 +43,7 @@ type Config struct {
 		BatchSize          int           `yaml:"batch_size" env:"RUN_BATCH_SIZE" env-default:"10000"`
 		MaxBatches         int           `yaml:"max_batches" env:"RUN_MAX_BATCHES" env-default:"10000"`
 		MaxAttempts        int           `yaml:"max_attempts" env:"RUN_MAX_ATTEMPTS" env-default:"3"`
+		VerifyParallelism  int           `yaml:"verify_parallelism" env:"RUN_VERIFY_PARALLELISM" env-default:"2"`
 		QueueTTL           time.Duration `yaml:"queue_ttl" env:"RUN_QUEUE_TTL" env-default:"30m"`
 		LeaseTTL           time.Duration `yaml:"lease_ttl" env:"RUN_LEASE_TTL" env-default:"10m"`
 		ScanInterval       time.Duration `yaml:"scan_interval" env:"RUN_SCAN_INTERVAL" env-default:"2s"`

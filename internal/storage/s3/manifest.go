@@ -37,7 +37,7 @@ func (client *Client) PutReport(ctx context.Context, run *models.Run, name strin
 
 func (client *Client) ReadReport(ctx context.Context, run *models.Run, obj Object) ([]byte, error) {
 	if !strings.HasPrefix(obj.Key, "runs/"+run.ID+"/") || strings.Contains(obj.Key, "..") || obj.Size <= 0 || obj.Size > maxObject || obj.Version == "" || obj.Version == "null" {
-		return nil, errors.New("invalid report object")
+		return nil, fmt.Errorf("%w: invalid report object", models.ErrInvalid)
 	}
 	body, info, _, err := (minio.Core{Client: client.mc}).GetObject(ctx, run.ReportBucket, obj.Key, minio.GetObjectOptions{VersionID: obj.Version})
 	if err != nil {
@@ -49,7 +49,7 @@ func (client *Client) ReadReport(ctx context.Context, run *models.Run, obj Objec
 		return nil, err
 	}
 	if info.VersionID != obj.Version || len(data) != obj.Size || Digest(data) != obj.SHA256 {
-		return nil, errors.New("invalid report checksum or version")
+		return nil, fmt.Errorf("%w: invalid report checksum or version", models.ErrInvalid)
 	}
 	return data, nil
 }

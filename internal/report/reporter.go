@@ -24,6 +24,7 @@ type Reporter struct {
 	Repo                *postgres.Repository
 	Store               *s3.Client
 	Log                 *slog.Logger
+	VerifyParallelism   int
 }
 type Payment struct {
 	Deal     string `json:"deal" parquet:"deal"`
@@ -69,6 +70,20 @@ type Manifest struct {
 	Parts   []Part     `json:"parts"`
 }
 type totals map[Dimension]*big.Rat
+
+func (values totals) merge(totals []Total) error {
+	for _, total := range totals {
+		amount, ok := new(big.Rat).SetString(total.NPV)
+		if !ok {
+			return models.ErrInvalid
+		}
+		if values[total.Dimension] == nil {
+			values[total.Dimension] = new(big.Rat)
+		}
+		values[total.Dimension].Add(values[total.Dimension], amount)
+	}
+	return nil
+}
 
 func (values totals) add(row *Payment) error {
 	if row.PV == "" {

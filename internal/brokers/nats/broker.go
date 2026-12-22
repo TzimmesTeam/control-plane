@@ -100,9 +100,8 @@ func (b *Broker) Start(ctx, consumerCtx context.Context, handler EventHandler) e
 	return nil
 }
 func (b *Broker) handleMessage(consumerCtx context.Context, handler EventHandler, msg jetstream.Msg) {
-	// Dense schedules can take longer than AckWait to validate and publish to S3.
-	// Stop the heartbeat before settling the delivery, including on cancellation.
-	handleCtx, cancel := context.WithTimeout(consumerCtx, 4*time.Minute)
+	// Acknowledge native results after the verification job is stored.
+	handleCtx, cancel := context.WithTimeout(consumerCtx, 30*time.Second)
 	done := b.extendDelivery(handleCtx, msg)
 	routeErr := b.route(handleCtx, handler, msg.Data())
 	cancel()
