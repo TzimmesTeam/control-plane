@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -86,7 +87,12 @@ func (s *Service) prepare(ctx context.Context, id string) error {
 }
 
 func (s *Service) prepareCurves(ctx context.Context, run *models.Run) error {
-	data, err := s.curves.Fetch(ctx, run.ReportDate)
+	// New dashboard imports opt into latest curves without changing the cashflow valuation date.
+	date := run.ReportDate
+	if strings.HasPrefix(run.SnapshotID, "ui-csv-latest-") {
+		date = ""
+	}
+	data, err := s.curves.Fetch(ctx, date)
 	if err != nil {
 		return fmt.Errorf("download curves: %w", err)
 	}

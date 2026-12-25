@@ -226,3 +226,27 @@ func checkPublication(t *testing.T, mode string) {
 		t.Fatalf("published source did not resume preregistered run: %+v", current)
 	}
 }
+
+func TestCSVSnapshotCurveSelection(t *testing.T) {
+	const date = "2022-08-31"
+	for _, tc := range []struct{ name, snapshot, curveDate string }{
+		{"new import", "ui-csv-latest-ab12", ""},
+		{"legacy import", "ui-csv-ab12", date},
+		{"generator", "ui-ordinary-ab12", date},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _, pub := fixture(t, 1)
+			ctx := context.Background()
+			if _, err := s.Prepared(ctx, &CreateRunInput{SnapshotID: tc.snapshot, ReportDate: date}); err != nil {
+				t.Fatal(err)
+			}
+			s.Tick(ctx)
+			if dates := s.curves.(*fakeCurveSource).dates; !slices.Equal(dates, []string{tc.curveDate}) {
+				t.Fatalf("curve dates %q", dates)
+			}
+			if len(pub.tasks) != 1 || pub.tasks[0].ReportDate != date {
+				t.Fatal("valuation date not preserved")
+			}
+		})
+	}
+}
