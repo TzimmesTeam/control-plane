@@ -34,7 +34,7 @@ func TestAnalyticsScan(t *testing.T) {
 			defer server.Close()
 			worker := Reporter{Analytics: server.URL, Password: "test"}
 			seen := 0
-			err := worker.scan(t.Context(), generation, 0, 1, &tc.selection, func(p *Payment, index int64) error {
+			err := worker.scan(t.Context(), generation, 0, 1, 0, &tc.selection, func(p *Payment, index int64) error {
 				if p.PV != "1.23456789" || index != 0 {
 					t.Error("incorrect payment")
 				}
@@ -101,17 +101,7 @@ func TestVerifyImportChecksOrderAndDigest(t *testing.T) {
 		{"missing generation", "incomplete analytics generation", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if !strings.HasPrefix(r.URL.Query().Get("query"), "SELECT *") {
-					t.Error("unexpected query before full readback")
-				}
-				output := json.NewEncoder(w)
-				for _, row := range tc.rows {
-					if err := output.Encode(row); err != nil {
-						t.Error(err)
-					}
-				}
-			}))
+			server := readbackServer(t, tc.rows)
 			defer server.Close()
 			worker := Reporter{Analytics: server.URL}
 			err := worker.verifyImport(t.Context(), gen, manifest, sum[:])
@@ -120,4 +110,64 @@ func TestVerifyImportChecksOrderAndDigest(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAnalyticsPageLimit(t *testing.T) {
+	f := filter{Scenario: "base"}
+	page, _ := f.scanParams("generation", 20, 51)
+	if page.Get("param_max_rows") != "51" || !strings.Contains(page.Get("query"), "ORDER BY ordinal LIMIT {max_rows:UInt64} SETTINGS") || page.Get("param_scenario") != "base" {
+		t.Fatal(page)
+	}
+	full, _ := f.scanParams("generation", 0, 0)
+	if strings.Contains(full.Get("query"), "LIMIT") || full.Has("param_max_rows") {
+		t.Fatal(full)
+	}
+}
+
+func BenchmarkVerifyImport(b *testing.B) {
+	const gen = "c85dbe30-6581-415a-bfc0-53b7ebcf7f7a"
+	var data bytes.Buffer
+	enc := json.NewEncoder(&data)
+	values := totals{}
+	const count = 4096
+	for i := range count {
+		row := record{gen, int64(i), Payment{Deal: fmt.Sprint(i), Currency: "643", Scenario: "base", Bucket: "1d", PV: "1.25"}}
+		if err := enc.Encode(row); err != nil {
+			b.Fatal(err)
+		}
+		if err := values.add(&row.Payment); err != nil {
+			b.Fatal(err)
+		}
+	}
+	sums, err := values.reduce()
+	if err != nil {
+		b.Fatal(err)
+	}
+	manifest := &Manifest{Summary: Summary{Rows: count, Totals: sums}}
+	digest := sha256.Sum256(data.Bytes())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(data.Bytes()) }))
+	defer srv.Close()
+	worker := Reporter{Analytics: srv.URL}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := worker.verifyImport(b.Context(), gen, manifest, digest[:]); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func readbackServer(t *testing.T, rows []record) *httptest.Server {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Query().Get("query"), "SELECT *") {
+			t.Error("unexpected query before full readback")
+		}
+		output := json.NewEncoder(w)
+		for i := range rows {
+			if err := output.Encode(&rows[i]); err != nil {
+				t.Error(err)
+			}
+		}
+	}))
+
+	return server
 }

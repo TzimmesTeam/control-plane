@@ -72,7 +72,7 @@ func TestReportHTTPRevisionFilterAndFallback(t *testing.T) {
 	get := func(path string, want int) *httptest.ResponseRecorder {
 		t.Helper()
 		w := httptest.NewRecorder()
-		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/runs/test/"+path, nil))
+		router.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/runs/test/"+path, nil))
 		if w.Code != want {
 			t.Fatalf("%s: HTTP %d, want %d: %s", path, w.Code, want, w.Body)
 		}
@@ -122,7 +122,7 @@ func TestReportHTTPRejectsDuplicateObjects(t *testing.T) {
 	manifest.Summary.Rows++
 	setReportRevision(t, repo, store, manifest)
 	w := httptest.NewRecorder()
-	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/runs/test/summary", nil))
+	router.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/runs/test/summary", nil))
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("duplicate object delivered: %d", w.Code)
 	}
@@ -139,7 +139,11 @@ func TestReportHTTPInterruptsFailedDownloads(t *testing.T) {
 	defer server.Close()
 	for _, format := range []string{"csv", "xlsx"} {
 		t.Run(format, func(t *testing.T) {
-			resp, err := server.Client().Get(server.URL + "/v1/runs/test/export?format=" + format)
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/v1/runs/test/export?format="+format, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := server.Client().Do(req)
 			if err != nil {
 				t.Fatal(err)
 			}

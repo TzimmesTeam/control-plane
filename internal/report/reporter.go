@@ -225,7 +225,7 @@ func (worker *Reporter) publish(ctx context.Context, job *postgres.Claim) (s3.Ob
 	if err != nil {
 		return s3.Object{}, err
 	}
-	if err := validateParts(&manifest); err != nil {
+	if err = validateParts(&manifest); err != nil {
 		return s3.Object{}, err
 	}
 	data, err := json.Marshal(manifest)

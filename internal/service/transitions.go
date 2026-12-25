@@ -135,44 +135,38 @@ func (s *Service) recordProgress(ctx context.Context, event *events.Result, task
 func (s *Service) acceptManifest(ctx context.Context, event *events.Result) error {
 	const verifyTimeout = 4 * time.Minute
 	delivery, err := s.repo.GetTask(ctx, event.TaskID)
-	if errors.Is(err, models.ErrNotFound) || (err == nil && delivery.State == "done") {
+	if errors.Is(err, models.ErrNotFound) {
 		return nil
 	}
-	if err != nil {
+	if err != nil || delivery.State == "done" {
 		return err
 	}
 	verifier := uuid.NewString()
 	var run *models.Run
 	claimed := false
 	err = s.repo.WithinTx(ctx, func(ctx context.Context) error {
-		var err error
-		run, err = s.repo.LockRun(ctx, delivery.Task.RunID)
-		if err != nil || run.State != models.Running {
-			return err
+		var claimErr error
+		run, claimErr = s.repo.LockRun(ctx, delivery.Task.RunID)
+		if claimErr != nil || run.State != models.Running {
+			return claimErr
 		}
-		delivery, err = s.repo.GetTask(ctx, event.TaskID)
-		if err != nil || delivery.State == "done" {
-			return err
+		delivery, claimErr = s.repo.GetTask(ctx, event.TaskID)
+		if claimErr != nil || delivery.State == "done" {
+			return claimErr
 		}
 		if !run.Native || s.cfg.Verify == nil {
 			return models.ErrInvalid
 		}
-		claimed, err = s.repo.ClaimVerification(ctx, event.TaskID, verifier, verifyTimeout+time.Minute)
-		if err == nil && !claimed {
+		claimed, claimErr = s.repo.ClaimVerification(ctx, event.TaskID, verifier, verifyTimeout+time.Minute)
+		if claimErr == nil && !claimed {
 			return errors.New("result verification already in progress")
 		}
-		return err
+		return claimErr
 	})
 	if err != nil || !claimed {
 		return err
 	}
-	defer func() {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		if err := s.repo.ReleaseVerification(cleanup, event.TaskID, verifier); err != nil {
-			s.log.Warn("release result verification", "task_id", event.TaskID, "error", err)
-		}
-	}()
+	defer s.releaseVerification(ctx, event.TaskID, verifier)
 
 	started := time.Now()
 	work, cancel := context.WithTimeout(ctx, verifyTimeout)
@@ -195,7 +189,7 @@ func (s *Service) applyTransition(ctx context.Context, event *events.Result, exp
 	if run.State != models.Running || delivery.State == "done" {
 		return nil
 	}
-	if expired && (delivery.State != "sent" || !delivery.Expired || delivery.Verifier != "") {
+	if staleExpiry(delivery, expired) {
 		return nil
 	}
 	if event.Status == "progress" {
@@ -237,4 +231,16 @@ func (s *Service) lockDelivery(ctx context.Context, taskID string) (*models.Run,
 		return nil, nil, err
 	}
 	return run, delivery, nil
+}
+
+func (s *Service) releaseVerification(ctx context.Context, taskID, verifier string) {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := s.repo.ReleaseVerification(cleanup, taskID, verifier); err != nil {
+		s.log.Warn("release result verification", "task_id", taskID, "error", err)
+	}
+}
+
+func staleExpiry(d *models.Delivery, expired bool) bool {
+	return expired && (d.State != "sent" || !d.Expired || d.Verifier != "")
 }

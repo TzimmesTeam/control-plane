@@ -136,13 +136,7 @@ func planRowGroups(ctx context.Context, runID string, reader io.ReaderAt, size i
 		// Cut at the group boundary nearest the remaining rows per worker.
 		// Keep greedy packing if extra cuts could exceed the batch limit.
 		slots := min(workerSlots, maxBatches) - len(batches)
-		shareFull := false
-		if slots > 1 && (len(footer.RowGroups) <= maxBatches || footer.NumRows <= int64(batchSize)) {
-			remaining := int(footer.NumRows-total) + rows + count
-			target := 1 + (remaining-1)/slots
-			shareFull = count+rows/2 >= target || len(footer.RowGroups)-i < slots
-		}
-		if count > 0 && rows > 0 && (rows > batchSize-count || shareFull) {
+		if cutBeforeGroup(slots, len(footer.RowGroups)-i, count, rows, int(footer.NumRows-total), batchSize, len(footer.RowGroups) <= maxBatches || footer.NumRows <= int64(batchSize)) {
 			if err := addBatch(i); err != nil {
 				return nil, err
 			}
@@ -158,4 +152,18 @@ func planRowGroups(ctx context.Context, runID string, reader io.ReaderAt, size i
 		}
 	}
 	return batches, nil
+}
+
+func cutBeforeGroup(slots, groups, count, rows, remaining, batchSize int, allowed bool) bool {
+	if count == 0 || rows == 0 {
+		return false
+	}
+	if rows > batchSize-count {
+		return true
+	}
+	if !allowed || slots <= 1 {
+		return false
+	}
+	target := 1 + (remaining+rows+count-1)/slots
+	return count+rows/2 >= target || groups < slots
 }

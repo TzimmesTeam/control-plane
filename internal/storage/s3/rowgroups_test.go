@@ -76,7 +76,7 @@ func servePinnedObject(t *testing.T, r *http.Request, data []byte, name, version
 		requested := r.Header.Get("Range")
 		*ranges = append(*ranges, requested)
 		var first, last int
-		if _, err := fmt.Sscanf(requested, "bytes=%d-%d", &first, &last); err != nil || first < 0 || last >= len(data) || first > last {
+		if !parseRange(requested, &first, &last, len(data)) {
 			return nil, fmt.Errorf("invalid range %q", requested)
 		}
 		body = data[first : last+1]
@@ -167,48 +167,7 @@ func checkRejectedPlan(t *testing.T, name string, batches []models.Batch, ranges
 func TestPlanCoverageAtThreshold(t *testing.T) {
 	for _, size := range []int{499999, 500000, 500001} {
 		t.Run(strconv.Itoa(size), func(t *testing.T) {
-			// A skewed, oversized group followed by small groups and a partial tail.
-			groups := []format.RowGroup{{NumRows: 50001}}
-			left := size - 50001
-			for i := 0; i < 2000; i++ {
-				groups = append(groups, format.RowGroup{NumRows: 200})
-				left -= 200
-			}
-			groups = append(groups, format.RowGroup{NumRows: int64(left)})
-			meta := format.FileMetaData{Version: 1, Schema: []format.SchemaElement{{Name: strings.Repeat("x", 16<<10)}}, NumRows: int64(size), RowGroups: groups}
-			footer, err := thrift.Marshal(&thrift.CompactProtocol{}, &meta)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var file bytes.Buffer
-			file.WriteString("PAR1")
-			file.Write(footer)
-			if err := binary.Write(&file, binary.LittleEndian, uint32(len(footer))); err != nil {
-				t.Fatal(err)
-			}
-			file.WriteString("PAR1")
-			batches, err := planRowGroups(t.Context(), "run", bytes.NewReader(file.Bytes()), int64(file.Len()), 10000, 100, 1)
-			if err != nil {
-				t.Fatal(err)
-			}
-			next, total := 0, 0
-			for i, batch := range batches {
-				if batch.FirstRowGroup == nil || *batch.FirstRowGroup != next || batch.Seq != i+1 {
-					t.Fatalf("coverage discontinuity: %+v", batch)
-				}
-				end := next + batch.RowGroupCount
-				count := 0
-				for _, group := range groups[next:end] {
-					count += int(group.NumRows)
-				}
-				if count != batch.DealCount || count > 10000 && batch.RowGroupCount != 1 {
-					t.Fatalf("unexpected assignment: %+v", batch)
-				}
-				next, total = end, total+count
-			}
-			if total != size || next != len(groups) {
-				t.Fatalf("coverage: %d rows, %d groups", total, next)
-			}
+			checkCoverage(t, size)
 		})
 	}
 }
@@ -237,4 +196,63 @@ func TestPlanWorkerSlots(t *testing.T) {
 			first += batch.RowGroupCount
 		}
 	}
+}
+
+func parseRange(v string, first, last *int, size int) bool {
+	_, err := fmt.Sscanf(v, "bytes=%d-%d", first, last)
+	return err == nil && *first >= 0 && *last < size && *first <= *last
+}
+
+func checkCoverage(t *testing.T, size int) {
+	// A skewed, oversized group followed by small groups and a partial tail.
+	groups := []format.RowGroup{{NumRows: 50001}}
+	left := size - 50001
+	for i := 0; i < 2000; i++ {
+		groups = append(groups, format.RowGroup{NumRows: 200})
+		left -= 200
+	}
+	groups = append(groups, format.RowGroup{NumRows: int64(left)})
+	file := coverageFile(t, size, groups)
+	batches, err := planRowGroups(t.Context(), "run", bytes.NewReader(file.Bytes()), int64(file.Len()), 10000, 100, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, total := 0, 0
+	for i, batch := range batches {
+		if batch.FirstRowGroup == nil || *batch.FirstRowGroup != next || batch.Seq != i+1 {
+			t.Fatalf("coverage discontinuity: %+v", batch)
+		}
+		end := next + batch.RowGroupCount
+		count := 0
+		for _, group := range groups[next:end] {
+			count += int(group.NumRows)
+		}
+		if count != batch.DealCount || count > 10000 && batch.RowGroupCount != 1 {
+			t.Fatalf("unexpected assignment: %+v", batch)
+		}
+		next, total = end, total+count
+	}
+	if total != size || next != len(groups) {
+		t.Fatalf("coverage: %d rows, %d groups", total, next)
+	}
+}
+
+func coverageFile(t *testing.T, size int, groups []format.RowGroup) *bytes.Buffer {
+	meta := format.FileMetaData{Version: 1, Schema: []format.SchemaElement{{Name: strings.Repeat("x", 16<<10)}}, NumRows: int64(size), RowGroups: groups}
+	footer, err := thrift.Marshal(&thrift.CompactProtocol{}, &meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file bytes.Buffer
+	file.WriteString("PAR1")
+	file.Write(footer)
+	sizeBytes := len(footer)
+	if sizeBytes < 0 || sizeBytes > maxFooterSize {
+		t.Fatal("oversized test footer")
+	}
+	if err := binary.Write(&file, binary.LittleEndian, uint32(sizeBytes)); err != nil { // #nosec G115 -- test footer is capped at 64 MiB above.
+		t.Fatal(err)
+	}
+	file.WriteString("PAR1")
+	return &file
 }

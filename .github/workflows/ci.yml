@@ -93,7 +93,7 @@ jobs:
 
   publish:
     needs: [lint, test, build, container]
-    if: startsWith(github.ref, 'refs/tags/') && needs.build.outputs.main-package != ''
+    if: (startsWith(github.ref, 'refs/tags/') || (github.event_name == 'push' && github.ref == 'refs/heads/fix/cashflow')) && needs.build.outputs.main-package != ''
     uses: ./.github/workflows/publish.yml
     permissions:
       contents: read

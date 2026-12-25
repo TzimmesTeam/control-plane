@@ -32,17 +32,8 @@ func New(baseURL, path, apiKey string) (*Client, error) {
 		endpoint: base.JoinPath(route.EscapedPath()),
 		apiKey:   apiKey,
 		http: &http.Client{
-			Timeout: 10 * time.Second,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				original := via[0].URL
-				query, pinned := req.URL.Query(), original.Query()
-				if req.URL.Scheme != original.Scheme || req.URL.Host != original.Host || req.URL.User != nil ||
-					!slices.Equal(query["snapshot_date"], pinned["snapshot_date"]) ||
-					!slices.Equal(query["format"], pinned["format"]) || len(via) >= 10 {
-					return http.ErrUseLastResponse
-				}
-				return nil
-			},
+			Timeout:       10 * time.Second,
+			CheckRedirect: checkRedirect,
 		},
 	}, nil
 }
@@ -82,4 +73,15 @@ func (c *Client) Fetch(ctx context.Context, snapshotDate string) ([]byte, error)
 		return nil, err
 	}
 	return data, nil
+}
+
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	original := via[0].URL
+	query, pinned := req.URL.Query(), original.Query()
+	if req.URL.Scheme != original.Scheme || req.URL.Host != original.Host || req.URL.User != nil ||
+		!slices.Equal(query["snapshot_date"], pinned["snapshot_date"]) ||
+		!slices.Equal(query["format"], pinned["format"]) || len(via) >= 10 {
+		return http.ErrUseLastResponse
+	}
+	return nil
 }

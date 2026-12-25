@@ -48,23 +48,24 @@ func (worker *Reporter) query(ctx context.Context, params url.Values, body io.Re
 	return resp.Body, nil
 }
 
-func (worker *Reporter) scan(ctx context.Context, generation string, offset, count int64, selection *filter, emit visit) error {
+func (worker *Reporter) scan(ctx context.Context, generation string, offset, count int64, maxRows int, selection *filter, emit visit) error {
 	if err := worker.checkSize(ctx, generation, count); err != nil {
 		return err
 	}
-	return worker.scanRows(ctx, generation, offset, count, selection, emit)
+	return worker.scanRows(ctx, generation, offset, count, maxRows, selection, emit)
 }
 
-func (worker *Reporter) scanRows(ctx context.Context, generation string, offset, count int64, selection *filter, emit visit) error {
-	params, filtered := selection.scanParams(generation, offset)
+func (worker *Reporter) scanRows(ctx context.Context, generation string, offset, count int64, maxRows int, selection *filter, emit visit) error {
+	params, filtered := selection.scanParams(generation, offset, maxRows)
 	body, err := worker.query(ctx, params, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = body.Close() }()
 	decoder := json.NewDecoder(body)
+	var row record
 	for {
-		var row record
+		row = record{} // Missing JSON fields must not inherit values from the previous row.
 		err = decoder.Decode(&row)
 		if errors.Is(err, io.EOF) {
 			if !filtered && offset != count {
@@ -116,8 +117,10 @@ func (worker *Reporter) importOne(ctx context.Context, claim *postgres.Claim) er
 		buffer.Reset()
 		return nil
 	}
+	var rec record
 	err = worker.walkS3(ctx, run, manifest, &filter{}, 0, func(row *Payment, index int64) error {
-		if encodeErr := encoder.Encode(record{claim.Owner, index, *row}); encodeErr != nil {
+		rec = record{claim.Owner, index, *row}
+		if encodeErr := encoder.Encode(&rec); encodeErr != nil {
 			return encodeErr
 		}
 		if buffer.Len() >= 4<<20 {
@@ -137,11 +140,13 @@ func (worker *Reporter) verifyImport(ctx context.Context, generation string, man
 	actual := sha256.New()
 	values := totals{}
 	check := json.NewEncoder(actual)
-	err := worker.scanRows(ctx, generation, 0, manifest.Summary.Rows, &filter{}, func(row *Payment, index int64) error {
+	var rec record
+	err := worker.scanRows(ctx, generation, 0, manifest.Summary.Rows, 0, &filter{}, func(row *Payment, index int64) error {
 		if err := values.add(row); err != nil {
 			return err
 		}
-		return check.Encode(record{generation, index, *row})
+		rec = record{generation, index, *row}
+		return check.Encode(&rec)
 	})
 	if err != nil {
 		return err
@@ -194,11 +199,11 @@ func (worker *Reporter) state(ctx context.Context, run *models.Run) (string, str
 	return worker.Repo.ImportState(ctx, run)
 }
 
-func (worker *Reporter) walk(ctx context.Context, run *models.Run, manifest *Manifest, selection *filter, offset int64, emit visit) error {
+func (worker *Reporter) walk(ctx context.Context, run *models.Run, manifest *Manifest, selection *filter, offset int64, maxRows int, emit visit) error {
 	status, generation := worker.state(ctx, run)
 	if status == "active" {
 		started := false
-		err := worker.scan(ctx, generation, offset, manifest.Summary.Rows, selection, func(row *Payment, index int64) error {
+		err := worker.scan(ctx, generation, offset, manifest.Summary.Rows, maxRows, selection, func(row *Payment, index int64) error {
 			started = true
 			return emit(row, index)
 		})
@@ -238,7 +243,7 @@ func (worker *Reporter) checkSize(ctx context.Context, generation string, count 
 	return nil
 }
 
-func (selection *filter) scanParams(generation string, offset int64) (url.Values, bool) {
+func (selection *filter) scanParams(generation string, offset int64, maxRows int) (url.Values, bool) {
 	params := url.Values{"param_generation": {generation}}
 	params.Set("param_start", fmt.Sprint(offset))
 	query := `SELECT * FROM default.report_payments WHERE generation={generation:UUID} AND ordinal>={start:Int64}`
@@ -254,6 +259,11 @@ func (selection *filter) scanParams(generation string, offset int64) (url.Values
 			query += " AND " + field + "={" + field + ":String}"
 		}
 	}
-	params.Set("query", query+" ORDER BY ordinal SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSONEachRow")
+	query += " ORDER BY ordinal"
+	if maxRows > 0 {
+		query += " LIMIT {max_rows:UInt64}"
+		params.Set("param_max_rows", strconv.Itoa(maxRows))
+	}
+	params.Set("query", query+" SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSONEachRow")
 	return params, filtered
 }

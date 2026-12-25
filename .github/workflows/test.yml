@@ -29,7 +29,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ${{ vars.INFRA_REPOSITORY || format('{0}/infrastructure', github.repository_owner) }}
-          ref: bf8e02eae09f627ab086c37245255718bd45a036
+          ref: 568d0099b76cf9bfeb41ae4fb69cc5d6b78dfa52
           token: ${{ secrets.ZIMMES_REPO_READ_TOKEN || github.token }}
           path: deps/infra
           sparse-checkout: migrations/control-plane

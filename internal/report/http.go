@@ -95,12 +95,8 @@ func (worker *Reporter) load(ctx context.Context, run *models.Run) (*Manifest, e
 	if json.Unmarshal(raw, &obj) != nil || obj.SHA256 != run.ReportRevision {
 		return nil, errors.New("report pointer mismatch")
 	}
-	worker.manifestMu.Lock()
-	cached := worker.cached
-	worker.manifestMu.Unlock()
-	if cached.data != nil && cached.object == obj && cached.bucket == run.ReportBucket &&
-		cached.data.Summary.RunID == run.ID && cached.data.Summary.Deals == run.TotalDeals {
-		return cached.data, nil
+	if data := worker.cachedReport(run, obj); data != nil {
+		return data, nil
 	}
 	data, err := worker.Store.ReadReport(ctx, run, obj)
 	if err != nil {
@@ -225,7 +221,7 @@ func (worker *Reporter) servePayments(web *gin.Context, route string, run *model
 		}
 		controller := http.NewResponseController(web.Writer)
 		_ = controller.SetWriteDeadline(time.Now().Add(30 * time.Minute))
-		err = export(web.Writer, format, func(emit visit) error { return worker.walk(ctx, run, manifest, selection, 0, emit) })
+		err = export(web.Writer, format, func(emit visit) error { return worker.walk(ctx, run, manifest, selection, 0, 0, emit) })
 	} else {
 		limit, limitErr := strconv.Atoi(web.DefaultQuery("limit", "100"))
 		offset, cursorErr := start(run, selection, web.Query("cursor"))
@@ -236,7 +232,7 @@ func (worker *Reporter) servePayments(web *gin.Context, route string, run *model
 		rows := make([]Payment, 0, limit)
 		next := ""
 		stop := errors.New("page complete")
-		err = worker.walk(ctx, run, manifest, selection, offset, func(row *Payment, index int64) error {
+		err = worker.walk(ctx, run, manifest, selection, offset, limit+1, func(row *Payment, index int64) error {
 			if len(rows) == limit {
 				next = cursor(run, selection, index)
 				return stop
@@ -286,5 +282,17 @@ func emitRows(ctx context.Context, rows []Payment, selection *filter, index, off
 		}
 		index++
 	}
+	return nil
+}
+
+func (worker *Reporter) cachedReport(run *models.Run, obj s3.Object) *Manifest {
+	worker.manifestMu.Lock()
+	cached := worker.cached
+	worker.manifestMu.Unlock()
+	if cached.data != nil && cached.object == obj && cached.bucket == run.ReportBucket &&
+		cached.data.Summary.RunID == run.ID && cached.data.Summary.Deals == run.TotalDeals {
+		return cached.data
+	}
+
 	return nil
 }

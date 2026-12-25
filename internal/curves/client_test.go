@@ -116,7 +116,7 @@ func TestFetchCurvesRejectsCrossOriginRedirect(t *testing.T) {
 		if r.Header.Get("X-Metabase-Apikey") != "test-key" {
 			t.Error("missing key on configured origin")
 		}
-		http.Redirect(w, r, target.URL+r.URL.RequestURI(), http.StatusTemporaryRedirect)
+		http.Redirect(w, r, target.URL+"/curves?format=parquet&snapshot_date=2026-12-01", http.StatusTemporaryRedirect)
 	}))
 	defer source.Close()
 

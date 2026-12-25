@@ -378,13 +378,15 @@ func testOutboxClaimAndAcknowledgement(t *testing.T, ctx context.Context, r *Rep
 	if len(claimed) != 1 {
 		t.Fatal("double claim", len(claimed))
 	}
-	token := claimed[0].Token
+	checkPublicationLease(t, ctx, r, taskID, claimed[0].Token)
+}
+func checkPublicationLease(t *testing.T, ctx context.Context, r *Repository, taskID, token string) {
 	if _, err := r.db.ExecContext(ctx, `UPDATE cp_tasks SET lease_until=now() WHERE id=$1`, taskID); err != nil {
 		t.Fatal(err)
 	}
-	reclaimed, err := r.ClaimTasks(ctx, 1, time.Minute)
-	if err != nil || len(reclaimed) != 1 || reclaimed[0].Token == token || reclaimed[0].Task.ID != taskID {
-		t.Fatal("expired publication not recovered", reclaimed, err)
+	reclaimed, claimErr := r.ClaimTasks(ctx, 1, time.Minute)
+	if claimErr != nil || len(reclaimed) != 1 || reclaimed[0].Token == token || reclaimed[0].Task.ID != taskID {
+		t.Fatal("expired publication not recovered", reclaimed, claimErr)
 	}
 	if err := r.ReleaseTask(ctx, taskID, token); err != nil {
 		t.Fatal(err)
@@ -463,9 +465,9 @@ func TestPostgresNativeLeasesAndReportRevision(t *testing.T) {
 	if err := r.EnsureRun(ctx, runID, runID); err != nil {
 		t.Fatal(err)
 	}
-	run, err := r.GetRun(ctx, runID)
-	if err != nil {
-		t.Fatal(err)
+	run, loadErr := r.GetRun(ctx, runID)
+	if loadErr != nil {
+		t.Fatal(loadErr)
 	}
 	run.State, run.CurvesURI = models.Running, "s3://curves/test"
 	if err := r.WithinTx(ctx, func(ctx context.Context) error {
@@ -493,6 +495,11 @@ func TestPostgresNativeLeasesAndReportRevision(t *testing.T) {
 		t.Fatal("old verifier released new lease", delivery, err)
 	}
 
+	checkReportLease(t, ctx, r, run)
+	checkImportLease(t, ctx, r, run)
+}
+func checkReportLease(t *testing.T, ctx context.Context, r *Repository, run *models.Run) {
+	runID := run.ID
 	run.State = models.Reporting
 	if err := r.SaveRun(ctx, run); err != nil {
 		t.Fatal(err)
@@ -501,42 +508,45 @@ func TestPostgresNativeLeasesAndReportRevision(t *testing.T) {
 	if err != nil || old == nil {
 		t.Fatal("claim report", old, err)
 	}
-	if _, err := r.db.ExecContext(ctx, `UPDATE cp_reports SET lease_until=now() WHERE run_id=$1`, runID); err != nil {
+	if _, err = r.db.ExecContext(ctx, `UPDATE cp_reports SET lease_until=now() WHERE run_id=$1`, runID); err != nil {
 		t.Fatal(err)
 	}
 	fresh, err := r.ClaimReport(ctx)
 	if err != nil || fresh == nil || fresh.Owner == old.Owner {
 		t.Fatal("recover report", fresh, err)
 	}
-	if err := r.FinishReport(ctx, old, "stale", []byte("{}")); err != nil {
+	if err = r.FinishReport(ctx, old, "stale", []byte("{}")); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.FinishReport(ctx, fresh, "verified", []byte("{}")); err != nil {
+	if err = r.FinishReport(ctx, fresh, "verified", []byte("{}")); err != nil {
 		t.Fatal(err)
 	}
-	if run, err := r.GetRun(ctx, runID); err != nil || run.ReportRevision != "verified" || !run.ResultsReady {
-		t.Fatal("unexpected report revision", run, err)
+	if got, err := r.GetRun(ctx, runID); err != nil || got.ReportRevision != "verified" || !got.ResultsReady {
+		t.Fatal("unexpected report revision", got, err)
 	}
 
+}
+func checkImportLease(t *testing.T, ctx context.Context, r *Repository, run *models.Run) {
+	runID := run.ID
 	first, err := r.ClaimImport(ctx)
 	if err != nil || first == nil || first.Revision != "verified" {
 		t.Fatal("claim import", first, err)
 	}
-	if _, err := r.db.ExecContext(ctx, `UPDATE cp_report_imports SET lease_until=now() WHERE run_id=$1`, runID); err != nil {
+	if _, err = r.db.ExecContext(ctx, `UPDATE cp_report_imports SET lease_until=now() WHERE run_id=$1`, runID); err != nil {
 		t.Fatal(err)
 	}
 	second, err := r.ClaimImport(ctx)
 	if err != nil || second == nil || second.Owner == first.Owner {
 		t.Fatal("recover import", second, err)
 	}
-	if err := r.FinishImport(ctx, first, true); err != nil {
+	if err = r.FinishImport(ctx, first, true); err != nil {
 		t.Fatal(err)
 	}
 	run.ReportRevision = "verified"
 	if status, generation := r.ImportState(ctx, run); status != "pending" || generation != "" {
 		t.Fatal("stale import became active", status, generation)
 	}
-	if err := r.FinishImport(ctx, second, true); err != nil {
+	if err = r.FinishImport(ctx, second, true); err != nil {
 		t.Fatal(err)
 	}
 	if status, generation := r.ImportState(ctx, run); status != "active" || generation != second.Owner {
