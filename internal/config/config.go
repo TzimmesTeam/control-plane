@@ -35,11 +35,13 @@ type Config struct {
 		PreparedKey    string `yaml:"prepared_key" env:"S3_PREPARED_KEY"`
 	} `yaml:"s3"`
 	Curves struct {
+		APIKey  string `yaml:"-"`
 		BaseURL string `yaml:"base_url" env:"CURVES_BASE_URL" env-default:"http://localhost:8090"`
 		Path    string `yaml:"path" env:"CURVES_PATH" env-default:"/api/v1/curves"`
 	} `yaml:"curves"`
 	Run struct {
 		DefaultPortfolioID string        `yaml:"default_portfolio_id" env:"RUN_DEFAULT_PORTFOLIO_ID" env-default:"{snapshot_id}"`
+		WorkerSlots        int           `yaml:"worker_slots" env:"RUN_WORKER_SLOTS" env-default:"1"`
 		BatchSize          int           `yaml:"batch_size" env:"RUN_BATCH_SIZE" env-default:"10000"`
 		MaxBatches         int           `yaml:"max_batches" env:"RUN_MAX_BATCHES" env-default:"10000"`
 		MaxAttempts        int           `yaml:"max_attempts" env:"RUN_MAX_ATTEMPTS" env-default:"3"`
@@ -66,6 +68,7 @@ func MustLoad() *Config {
 	if err := cleanenv.ReadConfig(configPath, &cfg); err != nil {
 		panic("failed to read config: " + err.Error())
 	}
+	cfg.Curves.APIKey = os.Getenv("CURVES_API_KEY")
 	return &cfg
 }
 

@@ -4,13 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"github.com/TzimmesTeam/control-plane/internal/domain/models"
+
 	"github.com/google/uuid"
+
+	"github.com/TzimmesTeam/control-plane/internal/domain/models"
 )
 
 type Claim struct {
-	RunID, Owner string
-	Attempts     int
+	RunID, Owner, Revision string
+	Attempts               int
 }
 
 func (repo *Repository) ClaimReport(ctx context.Context) (*Claim, error) {
@@ -18,7 +20,7 @@ func (repo *Repository) ClaimReport(ctx context.Context) (*Claim, error) {
 	err := repo.db.QueryRowContext(ctx, `UPDATE cp_reports SET owner=$1,lease_until=now()+interval '5 minutes',attempts=attempts+1
  WHERE run_id=(SELECT job.run_id FROM cp_reports job JOIN cp_runs run ON run.id=job.run_id
  WHERE job.manifest IS NULL AND run.body->>'state'='reporting' AND job.lease_until<=now()
- ORDER BY job.lease_until FOR UPDATE OF job SKIP LOCKED LIMIT 1)
+ ORDER BY job.lease_until,job.run_id FOR UPDATE OF job SKIP LOCKED LIMIT 1)
  RETURNING run_id,attempts`, job.Owner).Scan(&job.RunID, &job.Attempts)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -33,7 +35,7 @@ func (repo *Repository) FinishReport(ctx context.Context, job *Claim, revision s
 			return err
 		}
 		var owned bool
-		if err = repo.q(ctx).QueryRowContext(ctx, `SELECT owner=$2 AND lease_until>now() FROM cp_reports WHERE run_id=$1 FOR UPDATE`, job.RunID, job.Owner).Scan(&owned); err != nil || !owned {
+		if err = repo.q(ctx).QueryRowContext(ctx, `SELECT owner=$2 AND lease_until>clock_timestamp() FROM cp_reports WHERE run_id=$1 FOR UPDATE`, job.RunID, job.Owner).Scan(&owned); err != nil || !owned {
 			return err
 		}
 		if revision == "" {

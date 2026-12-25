@@ -13,19 +13,19 @@ import (
 	"testing"
 
 	"github.com/minio/minio-go/v7"
+	"github.com/parquet-go/parquet-go/encoding/thrift"
+	"github.com/parquet-go/parquet-go/format"
 
 	"github.com/TzimmesTeam/control-plane/internal/domain/models"
 )
 
 func TestPlanReadsOnlyPinnedParquetMetadata(t *testing.T) {
 	data := parquetData(t, []idRow{{ID: 1}, {ID: 2}, {ID: 3}, {ID: 4}, {ID: 5}})
-	footerSize := int(binary.LittleEndian.Uint32(data[len(data)-8:]))
 	expectedRanges := []string{
 		"bytes=0-3",
-		fmt.Sprintf("bytes=%d-%d", len(data)-8, len(data)-1),
-		fmt.Sprintf("bytes=%d-%d", len(data)-8-footerSize, len(data)-9),
+		fmt.Sprintf("bytes=4-%d", len(data)-1),
 	}
-	for _, name := range []string{"pinned", "ETag only", "version only", "head revision mismatch", "ignored range", "changed range revision", "precondition failed"} {
+	for _, name := range []string{"pinned", "ETag only", "version only", "head revision mismatch", "ignored range", "changed range revision", "changed range version", "precondition failed"} {
 		t.Run(name, func(t *testing.T) {
 			checkPinnedPlan(t, data, expectedRanges, name)
 		})
@@ -34,15 +34,15 @@ func TestPlanReadsOnlyPinnedParquetMetadata(t *testing.T) {
 
 func TestPlanRowGroupsHandlesEmptyAndOversizedGroups(t *testing.T) {
 	empty := parquetData(t, []idRow{})
-	if batches, err := planRowGroups(t.Context(), "run", bytes.NewReader(empty), int64(len(empty)), 1, 10); err != nil || len(batches) != 0 {
+	if batches, err := planRowGroups(t.Context(), "run", bytes.NewReader(empty), int64(len(empty)), 1, 10, 1); err != nil || len(batches) != 0 {
 		t.Fatalf("empty file: %v, %v", batches, err)
 	}
 	data := parquetData(t, []idRow{{ID: 1}, {ID: 2}, {ID: 3}})
-	batches, err := planRowGroups(t.Context(), "run", bytes.NewReader(data), int64(len(data)), 1, 2)
+	batches, err := planRowGroups(t.Context(), "run", bytes.NewReader(data), int64(len(data)), 1, 2, 1)
 	if err != nil || len(batches) != 2 || batches[0].DealCount != 2 || batches[0].RowGroupCount != 1 {
 		t.Fatalf("oversized group was split: %v, %v", batches, err)
 	}
-	if _, err := planRowGroups(t.Context(), "run", bytes.NewReader(data), int64(len(data)), 1, 1); err == nil || !strings.Contains(err.Error(), "max_batches") {
+	if _, err := planRowGroups(t.Context(), "run", bytes.NewReader(data), int64(len(data)), 1, 1, 1); err == nil || !strings.Contains(err.Error(), "max_batches") {
 		t.Fatalf("batch limit: %v", err)
 	}
 }
@@ -89,6 +89,8 @@ func servePinnedObject(t *testing.T, r *http.Request, data []byte, name, version
 			body = data
 		case "changed range revision":
 			header.Set("ETag", `"etag-2"`)
+		case "changed range version":
+			header.Set("X-Amz-Version-Id", "version-2")
 		case "precondition failed":
 			resp.StatusCode = http.StatusPreconditionFailed
 			body = []byte(`<Error><Code>PreconditionFailed</Code></Error>`)
@@ -154,7 +156,85 @@ func checkRejectedPlan(t *testing.T, name string, batches []models.Batch, ranges
 	if err == nil || len(batches) != 0 {
 		t.Fatalf("unsafe object was planned: %v, %v", batches, err)
 	}
+	if (name == "changed range version" || name == "changed range revision") && !errors.Is(err, models.ErrConflict) {
+		t.Fatalf("changed range revision: %v", err)
+	}
 	if name == "head revision mismatch" && (!errors.Is(err, models.ErrConflict) || len(ranges) != 0) {
 		t.Fatalf("mismatched ETag was not detected before reading: %v, %v", ranges, err)
+	}
+}
+
+func TestPlanCoverageAtThreshold(t *testing.T) {
+	for _, size := range []int{499999, 500000, 500001} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			// A skewed, oversized group followed by small groups and a partial tail.
+			groups := []format.RowGroup{{NumRows: 50001}}
+			left := size - 50001
+			for i := 0; i < 2000; i++ {
+				groups = append(groups, format.RowGroup{NumRows: 200})
+				left -= 200
+			}
+			groups = append(groups, format.RowGroup{NumRows: int64(left)})
+			meta := format.FileMetaData{Version: 1, Schema: []format.SchemaElement{{Name: strings.Repeat("x", 16<<10)}}, NumRows: int64(size), RowGroups: groups}
+			footer, err := thrift.Marshal(&thrift.CompactProtocol{}, &meta)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var file bytes.Buffer
+			file.WriteString("PAR1")
+			file.Write(footer)
+			if err := binary.Write(&file, binary.LittleEndian, uint32(len(footer))); err != nil {
+				t.Fatal(err)
+			}
+			file.WriteString("PAR1")
+			batches, err := planRowGroups(t.Context(), "run", bytes.NewReader(file.Bytes()), int64(file.Len()), 10000, 100, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			next, total := 0, 0
+			for i, batch := range batches {
+				if batch.FirstRowGroup == nil || *batch.FirstRowGroup != next || batch.Seq != i+1 {
+					t.Fatalf("coverage discontinuity: %+v", batch)
+				}
+				end := next + batch.RowGroupCount
+				count := 0
+				for _, group := range groups[next:end] {
+					count += int(group.NumRows)
+				}
+				if count != batch.DealCount || count > 10000 && batch.RowGroupCount != 1 {
+					t.Fatalf("unexpected assignment: %+v", batch)
+				}
+				next, total = end, total+count
+			}
+			if total != size || next != len(groups) {
+				t.Fatalf("coverage: %d rows, %d groups", total, next)
+			}
+		})
+	}
+}
+
+func TestPlanWorkerSlots(t *testing.T) {
+	data := parquetData(t, make([]idRow, 19)) // Ten row groups, the last has one row.
+	for _, tc := range []struct {
+		slots, limit, size int
+		want               []int
+	}{
+		{1, 10, 32, []int{19}},
+		{3, 10, 32, []int{6, 6, 7}},
+		{5, 10, 32, []int{4, 4, 4, 4, 3}},
+		{5, 2, 32, []int{10, 9}},
+		{3, 10, 6, []int{6, 6, 6, 1}},
+	} {
+		got, err := planRowGroups(t.Context(), "run", bytes.NewReader(data), int64(len(data)), tc.size, tc.limit, tc.slots)
+		if err != nil || len(got) != len(tc.want) {
+			t.Fatalf("plan %+v: %v, %v", tc, got, err)
+		}
+		first := 0
+		for i, batch := range got {
+			if *batch.FirstRowGroup != first || batch.DealCount != tc.want[i] {
+				t.Fatalf("plan %+v: batch %d = %+v", tc, i, batch)
+			}
+			first += batch.RowGroupCount
+		}
 	}
 }

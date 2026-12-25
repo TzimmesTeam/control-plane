@@ -52,6 +52,10 @@ func (worker *Reporter) scan(ctx context.Context, generation string, offset, cou
 	if err := worker.checkSize(ctx, generation, count); err != nil {
 		return err
 	}
+	return worker.scanRows(ctx, generation, offset, count, selection, emit)
+}
+
+func (worker *Reporter) scanRows(ctx context.Context, generation string, offset, count int64, selection *filter, emit visit) error {
 	params, filtered := selection.scanParams(generation, offset)
 	body, err := worker.query(ctx, params, nil)
 	if err != nil {
@@ -85,6 +89,9 @@ func (worker *Reporter) importOne(ctx context.Context, claim *postgres.Claim) er
 	run, err := worker.Repo.GetRun(ctx, claim.RunID)
 	if err != nil {
 		return err
+	}
+	if !run.ResultsReady || run.ReportRevision != claim.Revision {
+		return errors.New("report revision changed before import")
 	}
 	manifest, err := worker.load(ctx, run)
 	if err != nil {
@@ -130,7 +137,7 @@ func (worker *Reporter) verifyImport(ctx context.Context, generation string, man
 	actual := sha256.New()
 	values := totals{}
 	check := json.NewEncoder(actual)
-	err := worker.scan(ctx, generation, 0, manifest.Summary.Rows, &filter{}, func(row *Payment, index int64) error {
+	err := worker.scanRows(ctx, generation, 0, manifest.Summary.Rows, &filter{}, func(row *Payment, index int64) error {
 		if err := values.add(row); err != nil {
 			return err
 		}
@@ -236,7 +243,11 @@ func (selection *filter) scanParams(generation string, offset int64) (url.Values
 	params.Set("param_start", fmt.Sprint(offset))
 	query := `SELECT * FROM default.report_payments WHERE generation={generation:UUID} AND ordinal>={start:Int64}`
 	filtered := false
-	for field, value := range map[string]string{"deal": selection.Deal, "date": selection.Date, "currency": selection.Currency, "scenario": selection.Scenario, "event": selection.Event} {
+	for _, item := range [...]struct{ field, value string }{
+		{"deal", selection.Deal}, {"date", selection.Date}, {"currency", selection.Currency},
+		{"scenario", selection.Scenario}, {"event", selection.Event},
+	} {
+		field, value := item.field, item.value
 		if value != "" {
 			filtered = true
 			params.Set("param_"+field, value)

@@ -1,6 +1,9 @@
 package report
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -62,4 +65,59 @@ func analyticsServer(t *testing.T, generation, count, scenario, data string) *ht
 		}
 		_, _ = fmt.Fprint(w, data)
 	}))
+}
+
+func TestVerifyImportChecksOrderAndDigest(t *testing.T) {
+	const gen = "c85dbe30-6581-415a-bfc0-53b7ebcf7f7a"
+	first := record{gen, 0, Payment{Deal: "1", Currency: "643", Scenario: "base", Bucket: "1d", PV: "1.25"}}
+	second := record{gen, 1, Payment{Deal: "2", Currency: "643", Scenario: "base", Bucket: "1d", PV: "2.75"}}
+	var expected bytes.Buffer
+	enc := json.NewEncoder(&expected)
+	values := totals{}
+	for _, row := range []record{first, second} {
+		if err := enc.Encode(row); err != nil {
+			t.Fatal(err)
+		}
+		if err := values.add(&row.Payment); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sum := sha256.Sum256(expected.Bytes())
+	totals, err := values.reduce()
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := &Manifest{Summary: Summary{Rows: 2, Totals: totals}}
+	reversedFirst, reversedSecond := second, first
+	reversedFirst.Ordinal, reversedSecond.Ordinal = 0, 1
+	for _, tc := range []struct {
+		name, want string
+		rows       []record
+	}{
+		{"verified", "", []record{first, second}},
+		{"duplicates", "invalid analytics row", []record{first, first}},
+		{"out of order", "invalid analytics row", []record{second, first}},
+		{"reordered payments", "analytics readback mismatch", []record{reversedFirst, reversedSecond}},
+		{"missing generation", "incomplete analytics generation", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !strings.HasPrefix(r.URL.Query().Get("query"), "SELECT *") {
+					t.Error("unexpected query before full readback")
+				}
+				output := json.NewEncoder(w)
+				for _, row := range tc.rows {
+					if err := output.Encode(row); err != nil {
+						t.Error(err)
+					}
+				}
+			}))
+			defer server.Close()
+			worker := Reporter{Analytics: server.URL}
+			err := worker.verifyImport(t.Context(), gen, manifest, sum[:])
+			if tc.want == "" && err != nil || tc.want != "" && (err == nil || err.Error() != tc.want) {
+				t.Fatalf("want %q, got %v", tc.want, err)
+			}
+		})
+	}
 }

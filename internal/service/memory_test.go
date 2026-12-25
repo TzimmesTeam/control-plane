@@ -17,10 +17,12 @@ import (
 )
 
 type memoryState struct {
-	Runs     map[string]*models.Run
-	Batches  map[string]*models.Batch
-	Tasks    map[string]*models.Delivery
-	Accepted map[string]string
+	Runs        map[string]*models.Run
+	Batches     map[string]*models.Batch
+	Tasks       map[string]*models.Delivery
+	Accepted    map[string]string
+	Publishers  map[string]string
+	VerifyUntil map[string]time.Time
 }
 type memoryRepo struct {
 	mu            sync.Mutex
@@ -38,7 +40,7 @@ func clone[T any](in T) T {
 }
 func newMemory() *memoryRepo {
 	return &memoryRepo{
-		data:      memoryState{Runs: map[string]*models.Run{}, Batches: map[string]*models.Batch{}, Tasks: map[string]*models.Delivery{}, Accepted: map[string]string{}},
+		data:      memoryState{Runs: map[string]*models.Run{}, Batches: map[string]*models.Batch{}, Tasks: map[string]*models.Delivery{}, Accepted: map[string]string{}, Publishers: map[string]string{}, VerifyUntil: map[string]time.Time{}},
 		completed: map[string]int{},
 	}
 }
@@ -106,14 +108,24 @@ func (r *memoryRepo) ListBatches(ctx context.Context, run string) ([]models.Batc
 	}
 	return out, nil
 }
-func (r *memoryRepo) RemainingBatches(ctx context.Context, run string) (int, error) {
-	count := 0
+func (r *memoryRepo) HasRemainingBatches(ctx context.Context, run string) (bool, error) {
 	for _, v := range r.data.Batches {
 		if v.RunID == run && v.Stage != models.Done {
-			count++
+			return true, nil
 		}
 	}
-	return count, nil
+	return false, nil
+}
+func (r *memoryRepo) SavePlan(ctx context.Context, batches []models.Batch, tasks []models.Task) error {
+	for i := range batches {
+		if err := r.SaveBatch(ctx, &batches[i]); err != nil {
+			return err
+		}
+		if err := r.AddTask(ctx, &tasks[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 func (r *memoryRepo) AddTask(ctx context.Context, v *models.Task) error {
 	if r.failAdd {
@@ -131,6 +143,9 @@ func (r *memoryRepo) GetTask(ctx context.Context, id string) (*models.Delivery, 
 	}
 	v = clone(v)
 	v.Expired = !time.Now().Before(v.LeaseUntil)
+	if !time.Now().Before(r.data.VerifyUntil[id]) {
+		v.Verifier = ""
+	}
 	return v, nil
 }
 func (r *memoryRepo) RecordProgress(ctx context.Context, id string, n int64, ttl time.Duration) error {
@@ -142,10 +157,13 @@ func (r *memoryRepo) RecordProgress(ctx context.Context, id string, n int64, ttl
 func (r *memoryRepo) FinishTask(ctx context.Context, id string) error {
 	v := r.data.Tasks[id]
 	v.State = "done"
+	v.Verifier = ""
+	delete(r.data.Publishers, id)
+	delete(r.data.VerifyUntil, id)
 	return nil
 }
 func (r *memoryRepo) AcceptAttempt(ctx context.Context, batch *models.Batch) error {
-	if r.completed[batch.TaskID] != batch.DealCount {
+	if batch.Manifest == nil && r.completed[batch.TaskID] != batch.DealCount {
 		return errors.New("missing marker for attempt")
 	}
 	if _, exists := r.data.Accepted[batch.ID]; exists {
@@ -154,10 +172,10 @@ func (r *memoryRepo) AcceptAttempt(ctx context.Context, batch *models.Batch) err
 	r.data.Accepted[batch.ID] = batch.TaskID
 	return nil
 }
-func (r *memoryRepo) ClaimTasks(ctx context.Context, limit int, lease time.Duration) ([]models.Task, error) {
+func (r *memoryRepo) ClaimTasks(ctx context.Context, limit int, lease time.Duration) ([]models.Publication, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := []models.Task{}
+	out := []models.Publication{}
 	for _, v := range r.data.Tasks {
 		run := r.data.Runs[v.Task.RunID]
 		if run.State.Terminal() {
@@ -166,7 +184,9 @@ func (r *memoryRepo) ClaimTasks(ctx context.Context, limit int, lease time.Durat
 		if v.State == "pending" || v.State == "publishing" && time.Now().After(v.LeaseUntil) {
 			v.State = "publishing"
 			v.LeaseUntil = time.Now().Add(lease)
-			out = append(out, clone(v.Task))
+			token := uuid.NewString()
+			r.data.Publishers[v.Task.ID] = token
+			out = append(out, models.Publication{Task: clone(v.Task), Token: token})
 			if len(out) == limit {
 				break
 			}
@@ -174,18 +194,36 @@ func (r *memoryRepo) ClaimTasks(ctx context.Context, limit int, lease time.Durat
 	}
 	return out, nil
 }
-func (r *memoryRepo) MarkSent(ctx context.Context, id string, lease time.Duration) error {
+func (r *memoryRepo) MarkSent(ctx context.Context, id, token string, lease time.Duration) error {
 	v := r.data.Tasks[id]
-	if v.State == "publishing" {
+	if v.State == "publishing" && r.data.Publishers[id] == token {
 		v.State = "sent"
 		v.LeaseUntil = time.Now().Add(lease)
 	}
 	return nil
 }
-func (r *memoryRepo) ReleaseTask(ctx context.Context, id string) error {
+func (r *memoryRepo) ReleaseTask(ctx context.Context, id, token string) error {
 	v := r.data.Tasks[id]
-	if v.State == "publishing" {
+	if v.State == "publishing" && r.data.Publishers[id] == token {
 		v.State = "pending"
+	}
+	return nil
+}
+func (r *memoryRepo) ClaimVerification(ctx context.Context, id, token string, lease time.Duration) (bool, error) {
+	task := r.data.Tasks[id]
+	if task.State == "done" || time.Now().Before(r.data.VerifyUntil[id]) {
+		return false, nil
+	}
+	task.Verifier = token
+	r.data.VerifyUntil[id] = time.Now().Add(lease)
+	return true, nil
+}
+func (r *memoryRepo) ReleaseVerification(ctx context.Context, id, token string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if task := r.data.Tasks[id]; task != nil && task.Verifier == token {
+		task.Verifier = ""
+		delete(r.data.VerifyUntil, id)
 	}
 	return nil
 }

@@ -17,6 +17,7 @@ s3:
   prepared_prefix: "source=core_banking/"
   prepared_key: ""
 curves:
+  # Server credential comes from CURVES_API_KEY.
   base_url: "http://localhost:8090"
   path: "/api/v1/curves"
 run:

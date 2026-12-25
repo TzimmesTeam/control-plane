@@ -41,7 +41,7 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 	if cfg.S3.CuratedBucket == "" {
 		return nil, fmt.Errorf("curated bucket is required")
 	}
-	curveClient, err := curves.New(cfg.Curves.BaseURL, cfg.Curves.Path)
+	curveClient, err := curves.New(cfg.Curves.BaseURL, cfg.Curves.Path, cfg.Curves.APIKey)
 	if err != nil {
 		return nil, err
 	}
@@ -59,6 +59,7 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 		return nil, schemaErr
 	}
 	store, err := s3.New(&s3.Config{
+		WorkerSlots:    cfg.Run.WorkerSlots,
 		Endpoint:       cfg.S3.Endpoint,
 		Region:         cfg.S3.Region,
 		AccessKey:      cfg.S3.AccessKey,

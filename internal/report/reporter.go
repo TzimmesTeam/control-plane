@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"sort"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/TzimmesTeam/control-plane/internal/domain/models"
@@ -21,9 +22,34 @@ import (
 
 type Reporter struct {
 	Analytics, Password string
-	Repo                *postgres.Repository
-	Store               *s3.Client
+	Repo                reportRepository
+	Store               reportStore
 	Log                 *slog.Logger
+
+	manifestMu sync.Mutex
+	cached     cachedManifest
+}
+type reportRepository interface {
+	GetRun(context.Context, string) (*models.Run, error)
+	ReportPointer(context.Context, *models.Run) ([]byte, error)
+	ListBatches(context.Context, string) ([]models.Batch, error)
+	AcceptedPayments(context.Context, *models.Batch) (*sql.Rows, error)
+	ClaimReport(context.Context) (*postgres.Claim, error)
+	FinishReport(context.Context, *postgres.Claim, string, []byte) error
+	ClaimImport(context.Context) (*postgres.Claim, error)
+	FinishImport(context.Context, *postgres.Claim, bool) error
+	ImportState(context.Context, *models.Run) (string, string)
+	RequeueMissing(context.Context, *models.Run, string) error
+}
+type reportStore interface {
+	ReadReport(context.Context, *models.Run, s3.Object) ([]byte, error)
+	PutReport(context.Context, *models.Run, string, []byte) (s3.Object, error)
+	Currencies(context.Context, *models.Run, *models.Batch) (map[int64]string, error)
+}
+type cachedManifest struct {
+	object s3.Object
+	bucket string
+	data   *Manifest
 }
 type Payment struct {
 	Deal     string `json:"deal" parquet:"deal"`
@@ -179,8 +205,8 @@ func (worker *Reporter) publish(ctx context.Context, job *postgres.Claim) (s3.Ob
 	values := totals{}
 	for index := range batches {
 		batch := &batches[index]
-		if batch.Stage != models.Done {
-			return s3.Object{}, errors.New("unfinished batch")
+		if batch.Stage != models.Done || batch.Seq != index+1 {
+			return s3.Object{}, errors.New("unfinished or unordered batch plan")
 		}
 		if run.Native {
 			err = worker.merge(ctx, run, batch, &manifest, values)
@@ -197,6 +223,9 @@ func (worker *Reporter) publish(ctx context.Context, job *postgres.Claim) (s3.Ob
 	}
 	manifest.Summary.Totals, err = values.reduce()
 	if err != nil {
+		return s3.Object{}, err
+	}
+	if err := validateParts(&manifest); err != nil {
 		return s3.Object{}, err
 	}
 	data, err := json.Marshal(manifest)

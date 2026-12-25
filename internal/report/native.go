@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/big"
 	"regexp"
@@ -52,12 +54,30 @@ func readPart[Row any](ctx context.Context, worker *Reporter, run *models.Run, o
 	if err != nil {
 		return nil, err
 	}
-	reader := bytes.NewReader(data)
-	file, err := parquet.OpenFile(reader, int64(len(data)))
+	return decodeRows[Row](data, limit)
+}
+
+func decodeRows[Row any](data []byte, limit int64) ([]Row, error) {
+	file, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)), parquet.SkipPageIndex(true), parquet.SkipBloomFilters(true))
 	if err != nil || file.NumRows() < 0 || file.NumRows() > limit {
 		return nil, fmt.Errorf("%w: invalid parquet count", models.ErrInvalid)
 	}
-	return parquet.Read[Row](reader, int64(len(data)))
+	var row Row
+	schema := parquet.SchemaOf(row)
+	for _, field := range schema.Fields() {
+		column, ok := file.Schema().Lookup(field.Name())
+		if !ok || column.MaxRepetitionLevel != 0 || column.Node.Type().Kind() != field.Type().Kind() {
+			return nil, fmt.Errorf("%w: invalid parquet column %s", models.ErrInvalid, field.Name())
+		}
+	}
+	rows := make([]Row, file.NumRows())
+	reader := parquet.NewGenericReader[Row](file, schema)
+	defer func() { _ = reader.Close() }()
+	n, err := reader.Read(rows)
+	if n != len(rows) || err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%w: incomplete parquet rows", models.ErrInvalid)
+	}
+	return rows, nil
 }
 
 func (worker *Reporter) Verify(ctx context.Context, run *models.Run, task *models.Task, pointer *models.ReportObject) (*models.ReportObject, error) {
@@ -78,7 +98,11 @@ func (worker *Reporter) Verify(ctx context.Context, run *models.Run, task *model
 	values := totals{}
 	owner := uuid.NewString()
 	path := strings.TrimSuffix(pointer.Key, "manifest.pb")
+	emit, flush := worker.pageWriter(ctx, run, &batch, owner, &result, values)
 	for index, pair := range raw.Parts {
+		if pair == nil {
+			return nil, models.ErrInvalid
+		}
 		name := path + strconv.Itoa(index)
 		flows, readErr := readPart[flow](ctx, worker, run, pair.Cashflow, name+"-cf.parquet", 100000)
 		if readErr != nil {
@@ -88,16 +112,15 @@ func (worker *Reporter) Verify(ctx context.Context, run *models.Run, task *model
 		if readErr != nil {
 			return nil, readErr
 		}
-		emit, flush := worker.pageWriter(ctx, run, &batch, owner, &result, values)
 		if err = join(flows, prices, task.Scenarios, currencies, reportDate, emit); err != nil {
-			return nil, err
-		}
-		if err = flush(); err != nil {
 			return nil, err
 		}
 	}
 	if len(currencies) != 0 {
 		return nil, fmt.Errorf("%w: missing deals", models.ErrInvalid)
+	}
+	if err = flush(); err != nil {
+		return nil, err
 	}
 	result.Summary.Totals, err = values.reduce()
 	if err != nil {
@@ -160,13 +183,16 @@ func (worker *Reporter) merge(ctx context.Context, run *models.Run, batch *model
 	if json.Unmarshal(data, &accepted) != nil || accepted.Schema != 1 || accepted.Source == nil || accepted.Summary.RunID != run.ID || accepted.Summary.Deals != batch.DealCount {
 		return models.ErrInvalid
 	}
+	if err := validateParts(&accepted); err != nil {
+		return err
+	}
 	for _, part := range accepted.Parts {
 		if part.Task != batch.TaskID || part.Batch != batch.ID {
 			return models.ErrInvalid
 		}
-		manifest.Parts = append(manifest.Parts, part)
-		manifest.Summary.Rows += int64(part.Rows)
 	}
+	manifest.Parts = append(manifest.Parts, accepted.Parts...)
+	manifest.Summary.Rows += accepted.Summary.Rows
 	for _, total := range accepted.Summary.Totals {
 		amount, ok := new(big.Rat).SetString(total.NPV)
 		if !ok {

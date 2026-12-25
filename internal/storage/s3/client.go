@@ -16,6 +16,7 @@ import (
 )
 
 type Config struct {
+	WorkerSlots    int
 	Endpoint       string
 	Region         string
 	AccessKey      string
@@ -124,7 +125,7 @@ func (c *Client) Plan(ctx context.Context, run *models.Run, batchSize, maxBatche
 	reader := &pinnedReader{
 		ctx: ctx, core: minio.Core{Client: c.mc}, bucket: bucket, key: key, revision: revision,
 	}
-	batches, planErr := planRowGroups(ctx, run.ID, reader, revision.Size, batchSize, maxBatches)
+	batches, planErr := planRowGroups(ctx, run.ID, reader, revision.Size, batchSize, maxBatches, c.cfg.WorkerSlots)
 	return batches, revision, planErr
 }
 func hasObjectIdentity(revision models.ObjectRevision) bool {

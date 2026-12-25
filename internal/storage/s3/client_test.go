@@ -35,7 +35,7 @@ type idRow struct {
 
 func TestPlanRejectsInvalidParquet(t *testing.T) {
 	data := []byte("bad")
-	if _, err := planRowGroups(t.Context(), "run", bytes.NewReader(data), int64(len(data)), 2, 10); err == nil {
+	if _, err := planRowGroups(t.Context(), "run", bytes.NewReader(data), int64(len(data)), 2, 10, 1); err == nil {
 		t.Fatal("corrupt input accepted")
 	}
 }

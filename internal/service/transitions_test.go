@@ -411,3 +411,78 @@ func checkSecondTask(t *testing.T, first, second *models.Task) {
 		t.Fatalf("retry changed the pinned input: %+v", second)
 	}
 }
+
+func TestNativeVerificationOwnership(t *testing.T) {
+	for _, name := range []string{"duplicate success", "canceled during verification", "crash and replay"} {
+		t.Run(name, func(t *testing.T) {
+			s, repo, _, pub := fixture(t, 1)
+			s.cfg.Native, s.cfg.ReportBucket = true, "reports"
+			run := start(t, s)
+			task := pub.tasks[0]
+			event := &events.Result{TaskID: task.ID, Status: "success", Manifest: &models.ReportObject{Key: "input"}}
+			entered, unblock := make(chan struct{}), make(chan struct{})
+			s.cfg.Verify = func(ctx context.Context, _ *models.Run, _ *models.Task, _ *models.ReportObject) (*models.ReportObject, error) {
+				close(entered)
+				<-unblock
+				return &models.ReportObject{Key: "verified"}, nil
+			}
+			other, err := NewService(s.log, repo, s.store, s.curves, pub, &s.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- s.HandleResult(t.Context(), event) }()
+			select {
+			case <-entered:
+			case err := <-done:
+				t.Fatalf("verification never started: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("verification timed out")
+			}
+			defer func() {
+				select {
+				case <-unblock:
+				default:
+					close(unblock)
+				}
+			}()
+			if err := other.HandleResult(t.Context(), event); err == nil {
+				t.Fatal("competing replica did not defer the duplicate")
+			}
+			if name == "canceled during verification" {
+				if _, err := other.CancelRun(t.Context(), run.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if name == "crash and replay" {
+				if err := repo.WithinTx(t.Context(), func(context.Context) error {
+					repo.data.VerifyUntil[task.ID] = time.Now().Add(-time.Second)
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				other.cfg.Verify = func(context.Context, *models.Run, *models.Task, *models.ReportObject) (*models.ReportObject, error) {
+					return &models.ReportObject{Key: "replayed"}, nil
+				}
+				apply(t, other, event)
+			}
+			close(unblock)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			apply(t, other, event)
+			if name == "canceled during verification" {
+				if len(repo.data.Accepted) != 0 || repo.data.Runs[run.ID].State != models.Canceled {
+					t.Fatal("canceled run accepted a result")
+				}
+				return
+			}
+			if len(repo.data.Accepted) != 1 || repo.data.Runs[run.ID].State != models.Reporting {
+				t.Fatal("expected exactly one accepted attempt")
+			}
+			if name == "crash and replay" && repo.data.Batches[task.BatchID].Manifest.Key != "replayed" {
+				t.Fatal("old verifier overwrote the replay")
+			}
+		})
+	}
+}

@@ -128,6 +128,15 @@ func (s *Service) recordPreparationFailure(ctx context.Context, run *models.Run,
 }
 
 func (s *Service) savePreparedBatches(ctx context.Context, run *models.Run, batches []models.Batch) error {
+	tasks := make([]models.Task, len(batches))
+	total := 0
+	for i := range batches {
+		batch := &batches[i]
+		total += batch.DealCount
+		tasks[i] = newTask(run, batch, 1)
+		batch.Stage = models.Cashflow
+		batch.TaskID = tasks[i].ID
+	}
 	return s.repo.WithinTx(ctx, func(ctx context.Context) error {
 		current, err := s.repo.LockRun(ctx, run.ID)
 		if err != nil {
@@ -145,27 +154,16 @@ func (s *Service) savePreparedBatches(ctx context.Context, run *models.Run, batc
 		current.CurvesVersion = run.CurvesVersion
 		current.CurvesETag = run.CurvesETag
 		current.TotalBatches = len(batches)
-		current.TotalDeals = 0
+		current.TotalDeals = total
 		current.State = models.Running
 		current.Error = ""
 		current.PlanningToken = ""
 		current.PlanningUntil = time.Time{}
-		for i := range batches {
-			batch := &batches[i]
-			current.TotalDeals += batch.DealCount
-			task := newTask(current, batch, 1)
-			batch.Stage = models.Cashflow
-			batch.TaskID = task.ID
-			if err := s.repo.SaveBatch(ctx, batch); err != nil {
-				return err
-			}
-			if err := s.repo.AddTask(ctx, &task); err != nil {
-				return err
-			}
-		}
 		if len(batches) == 0 {
 			current.State = models.Failed
 			current.Error = "prepared snapshot contains no accepted deals"
+		} else if err := s.repo.SavePlan(ctx, batches, tasks); err != nil {
+			return err
 		}
 		return s.repo.SaveRun(ctx, current)
 	})

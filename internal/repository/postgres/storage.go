@@ -185,8 +185,28 @@ func (r *Repository) GetBatch(ctx context.Context, run, id string) (*models.Batc
 func (r *Repository) ListBatches(ctx context.Context, run string) ([]models.Batch, error) {
 	return listJSON[models.Batch](ctx, r.q(ctx), `SELECT body FROM cp_batches WHERE run_id=$1 ORDER BY seq`, run)
 }
-func (r *Repository) RemainingBatches(ctx context.Context, run string) (int, error) {
-	var count int
-	err := r.q(ctx).QueryRowContext(ctx, `SELECT count(*) FROM cp_batches WHERE run_id=$1 AND body->>'stage'<>'done'`, run).Scan(&count)
-	return count, err
+func (r *Repository) HasRemainingBatches(ctx context.Context, run string) (bool, error) {
+	var remaining bool
+	err := r.q(ctx).QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM cp_batches WHERE run_id=$1 AND body->>'stage'<>'done')`, run).Scan(&remaining)
+	return remaining, err
+}
+
+func (r *Repository) SavePlan(ctx context.Context, batches []models.Batch, tasks []models.Task) error {
+	plan, err := json.Marshal(batches)
+	if err != nil {
+		return err
+	}
+	outbox, err := json.Marshal(tasks)
+	if err != nil {
+		return err
+	}
+	_, err = r.q(ctx).ExecContext(ctx, `WITH batches AS (
+ INSERT INTO cp_batches(run_id,id,seq,body)
+ SELECT (item->>'run_id')::uuid,(item->>'batch_id')::uuid,(item->>'seq')::integer,item
+ FROM jsonb_array_elements($1::jsonb) AS item
+ ON CONFLICT(run_id,id) DO UPDATE SET body=excluded.body)
+ INSERT INTO cp_tasks(id,run_id,payload)
+ SELECT (item->>'task_id')::uuid,(item->>'run_id')::uuid,item
+ FROM jsonb_array_elements($2::jsonb) AS item ON CONFLICT(id) DO NOTHING`, string(plan), string(outbox))
+	return err
 }

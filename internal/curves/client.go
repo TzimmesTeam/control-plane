@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
@@ -14,10 +15,11 @@ const maxParquetSize = 1 << 20
 
 type Client struct {
 	endpoint *url.URL
+	apiKey   string
 	http     *http.Client
 }
 
-func New(baseURL, path string) (*Client, error) {
+func New(baseURL, path, apiKey string) (*Client, error) {
 	base, err := url.Parse(baseURL)
 	if err != nil || base.Hostname() == "" || (base.Scheme != "http" && base.Scheme != "https") || base.User != nil || strings.ContainsAny(baseURL, "?#") {
 		return nil, fmt.Errorf("CURVES_BASE_URL must be an HTTP(S) URL without credentials, query or fragment")
@@ -28,7 +30,20 @@ func New(baseURL, path string) (*Client, error) {
 	}
 	return &Client{
 		endpoint: base.JoinPath(route.EscapedPath()),
-		http:     &http.Client{Timeout: 10 * time.Second},
+		apiKey:   apiKey,
+		http: &http.Client{
+			Timeout: 10 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				original := via[0].URL
+				query, pinned := req.URL.Query(), original.Query()
+				if req.URL.Scheme != original.Scheme || req.URL.Host != original.Host || req.URL.User != nil ||
+					!slices.Equal(query["snapshot_date"], pinned["snapshot_date"]) ||
+					!slices.Equal(query["format"], pinned["format"]) || len(via) >= 10 {
+					return http.ErrUseLastResponse
+				}
+				return nil
+			},
+		},
 	}, nil
 }
 
@@ -44,6 +59,9 @@ func (c *Client) Fetch(ctx context.Context, snapshotDate string) ([]byte, error)
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/octet-stream")
+	if c.apiKey != "" {
+		req.Header.Set("X-Metabase-Apikey", c.apiKey)
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, err

@@ -19,15 +19,18 @@ type Repository interface {
 	SaveBatch(context.Context, *models.Batch) error
 	GetBatch(context.Context, string, string) (*models.Batch, error)
 	ListBatches(context.Context, string) ([]models.Batch, error)
-	RemainingBatches(context.Context, string) (int, error)
+	HasRemainingBatches(context.Context, string) (bool, error)
+	SavePlan(context.Context, []models.Batch, []models.Task) error
 	AddTask(context.Context, *models.Task) error
 	GetTask(context.Context, string) (*models.Delivery, error)
 	FinishTask(context.Context, string) error
 	AcceptAttempt(context.Context, *models.Batch) error
-	ClaimTasks(context.Context, int, time.Duration) ([]models.Task, error)
+	ClaimTasks(context.Context, int, time.Duration) ([]models.Publication, error)
+	ClaimVerification(context.Context, string, string, time.Duration) (bool, error)
+	ReleaseVerification(context.Context, string, string) error
 	RecordProgress(context.Context, string, int64, time.Duration) error
-	MarkSent(context.Context, string, time.Duration) error
-	ReleaseTask(context.Context, string) error
+	MarkSent(context.Context, string, string, time.Duration) error
+	ReleaseTask(context.Context, string, string) error
 	ExpiredTasks(context.Context, int) ([]models.Task, error)
 }
 type ObjectStore interface {
@@ -152,7 +155,8 @@ func (s *Service) dispatch(ctx context.Context) {
 		if len(tasks) == 0 {
 			return
 		}
-		task := tasks[0]
+		claim := tasks[0]
+		task := claim.Task
 		publishCtx, cancel := context.WithTimeout(ctx, s.cfg.PublishTimeout)
 		if task.ResultBucket != "" {
 			s.logTiming("dispatch_s3", &task)
@@ -160,9 +164,9 @@ func (s *Service) dispatch(ctx context.Context) {
 		err = s.pub.PublishTask(publishCtx, &task)
 		cancel()
 		if err == nil {
-			err = s.repo.MarkSent(ctx, task.ID, s.cfg.QueueTTL)
+			err = s.repo.MarkSent(ctx, task.ID, claim.Token, s.cfg.QueueTTL)
 		} else {
-			if releaseErr := s.repo.ReleaseTask(ctx, task.ID); releaseErr != nil {
+			if releaseErr := s.repo.ReleaseTask(ctx, task.ID, claim.Token); releaseErr != nil {
 				s.log.Error("release task", "task_id", task.ID, "error", releaseErr)
 			}
 		}

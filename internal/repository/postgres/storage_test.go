@@ -357,7 +357,7 @@ func testOutboxClaimAndAcknowledgement(t *testing.T, ctx context.Context, r *Rep
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup
-	claims := make(chan []models.Task, 2)
+	claims := make(chan []models.Publication, 2)
 	errs := make(chan error, 2)
 	for i := 0; i < 2; i++ {
 		wg.Add(1)
@@ -371,17 +371,34 @@ func testOutboxClaimAndAcknowledgement(t *testing.T, ctx context.Context, r *Rep
 			t.Fatal(err)
 		}
 	}
-	count := 0
+	var claimed []models.Publication
 	for tasks := range claims {
-		count += len(tasks)
+		claimed = append(claimed, tasks...)
 	}
-	if count != 1 {
-		t.Fatal("double claim", count)
+	if len(claimed) != 1 {
+		t.Fatal("double claim", len(claimed))
+	}
+	token := claimed[0].Token
+	if _, err := r.db.ExecContext(ctx, `UPDATE cp_tasks SET lease_until=now() WHERE id=$1`, taskID); err != nil {
+		t.Fatal(err)
+	}
+	reclaimed, err := r.ClaimTasks(ctx, 1, time.Minute)
+	if err != nil || len(reclaimed) != 1 || reclaimed[0].Token == token || reclaimed[0].Task.ID != taskID {
+		t.Fatal("expired publication not recovered", reclaimed, err)
+	}
+	if err := r.ReleaseTask(ctx, taskID, token); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.MarkSent(ctx, taskID, token, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if delivery, err := r.GetTask(ctx, taskID); err != nil || delivery.State != "publishing" {
+		t.Fatal("old publisher changed a newer claim", delivery, err)
 	}
 	if err := r.FinishTask(ctx, taskID); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.MarkSent(ctx, taskID, time.Minute); err != nil {
+	if err := r.MarkSent(ctx, taskID, reclaimed[0].Token, time.Minute); err != nil {
 		t.Fatal(err)
 	}
 	delivery, err := r.GetTask(ctx, taskID)
@@ -396,14 +413,14 @@ func testBatchProgress(t *testing.T, ctx context.Context, r *Repository, runID, 
 	if err := r.SaveBatch(ctx, &batch); err != nil {
 		t.Fatal(err)
 	}
-	if remaining, err := r.RemainingBatches(ctx, runID); err != nil || remaining != 1 {
+	if remaining, err := r.HasRemainingBatches(ctx, runID); err != nil || !remaining {
 		t.Fatal(remaining, err)
 	}
 	batch.Stage = models.Done
 	if err := r.SaveBatch(ctx, &batch); err != nil {
 		t.Fatal(err)
 	}
-	if remaining, err := r.RemainingBatches(ctx, runID); err != nil || remaining != 0 {
+	if remaining, err := r.HasRemainingBatches(ctx, runID); err != nil || remaining {
 		t.Fatal(remaining, err)
 	}
 	batches, err := r.ListBatches(ctx, runID)
@@ -436,4 +453,93 @@ CREATE TABLE IF NOT EXISTS worker_results.completed_attempts (
 		return err
 	}
 	return nil
+}
+
+func TestPostgresNativeLeasesAndReportRevision(t *testing.T) {
+	r := integrationRepo(t)
+	applyMigrations(t, r, "0006_result_manifests.sql", "0007_report_imports.sql")
+	ctx := t.Context()
+	runID, batchID, taskID := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	if err := r.EnsureRun(ctx, runID, runID); err != nil {
+		t.Fatal(err)
+	}
+	run, err := r.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run.State, run.CurvesURI = models.Running, "s3://curves/test"
+	if err := r.WithinTx(ctx, func(ctx context.Context) error {
+		if err := r.SavePlan(ctx, []models.Batch{{ID: batchID, RunID: runID, Seq: 1, Stage: models.Cashflow, TaskID: taskID}},
+			[]models.Task{{ID: taskID, RunID: runID, BatchID: batchID}}); err != nil {
+			return err
+		}
+		return r.SaveRun(ctx, run)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := r.ClaimVerification(ctx, taskID, "first", -time.Second); err != nil || !ok {
+		t.Fatal("first verification claim", ok, err)
+	}
+	if ok, err := r.ClaimVerification(ctx, taskID, "second", time.Minute); err != nil || !ok {
+		t.Fatal("recovered verification claim", ok, err)
+	}
+	if ok, err := r.ClaimVerification(ctx, taskID, "third", time.Minute); err != nil || ok {
+		t.Fatal("duplicate verification claim", ok, err)
+	}
+	if err := r.ReleaseVerification(ctx, taskID, "first"); err != nil {
+		t.Fatal(err)
+	}
+	if delivery, err := r.GetTask(ctx, taskID); err != nil || delivery.Verifier != "second" {
+		t.Fatal("old verifier released new lease", delivery, err)
+	}
+
+	run.State = models.Reporting
+	if err := r.SaveRun(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	old, err := r.ClaimReport(ctx)
+	if err != nil || old == nil {
+		t.Fatal("claim report", old, err)
+	}
+	if _, err := r.db.ExecContext(ctx, `UPDATE cp_reports SET lease_until=now() WHERE run_id=$1`, runID); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := r.ClaimReport(ctx)
+	if err != nil || fresh == nil || fresh.Owner == old.Owner {
+		t.Fatal("recover report", fresh, err)
+	}
+	if err := r.FinishReport(ctx, old, "stale", []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.FinishReport(ctx, fresh, "verified", []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	if run, err := r.GetRun(ctx, runID); err != nil || run.ReportRevision != "verified" || !run.ResultsReady {
+		t.Fatal("unexpected report revision", run, err)
+	}
+
+	first, err := r.ClaimImport(ctx)
+	if err != nil || first == nil || first.Revision != "verified" {
+		t.Fatal("claim import", first, err)
+	}
+	if _, err := r.db.ExecContext(ctx, `UPDATE cp_report_imports SET lease_until=now() WHERE run_id=$1`, runID); err != nil {
+		t.Fatal(err)
+	}
+	second, err := r.ClaimImport(ctx)
+	if err != nil || second == nil || second.Owner == first.Owner {
+		t.Fatal("recover import", second, err)
+	}
+	if err := r.FinishImport(ctx, first, true); err != nil {
+		t.Fatal(err)
+	}
+	run.ReportRevision = "verified"
+	if status, generation := r.ImportState(ctx, run); status != "pending" || generation != "" {
+		t.Fatal("stale import became active", status, generation)
+	}
+	if err := r.FinishImport(ctx, second, true); err != nil {
+		t.Fatal(err)
+	}
+	if status, generation := r.ImportState(ctx, run); status != "active" || generation != second.Owner {
+		t.Fatal("verified import not active", status, generation)
+	}
 }

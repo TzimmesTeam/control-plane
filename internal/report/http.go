@@ -1,7 +1,6 @@
 package report
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -17,7 +16,6 @@ import (
 	"github.com/TzimmesTeam/control-plane/internal/domain/models"
 	"github.com/TzimmesTeam/control-plane/internal/storage/s3"
 	"github.com/gin-gonic/gin"
-	"github.com/parquet-go/parquet-go"
 )
 
 func (worker *Reporter) Register(router gin.IRouter) {
@@ -97,6 +95,13 @@ func (worker *Reporter) load(ctx context.Context, run *models.Run) (*Manifest, e
 	if json.Unmarshal(raw, &obj) != nil || obj.SHA256 != run.ReportRevision {
 		return nil, errors.New("report pointer mismatch")
 	}
+	worker.manifestMu.Lock()
+	cached := worker.cached
+	worker.manifestMu.Unlock()
+	if cached.data != nil && cached.object == obj && cached.bucket == run.ReportBucket &&
+		cached.data.Summary.RunID == run.ID && cached.data.Summary.Deals == run.TotalDeals {
+		return cached.data, nil
+	}
 	data, err := worker.Store.ReadReport(ctx, run, obj)
 	if err != nil {
 		return nil, err
@@ -105,17 +110,34 @@ func (worker *Reporter) load(ctx context.Context, run *models.Run) (*Manifest, e
 	if json.Unmarshal(data, &manifest) != nil || manifest.Schema != 1 || manifest.Summary.RunID != run.ID || manifest.Summary.Deals != run.TotalDeals {
 		return nil, errors.New("invalid report manifest")
 	}
+	if err := validateParts(&manifest); err != nil {
+		return nil, err
+	}
+	if len(data) <= 1<<20 {
+		worker.manifestMu.Lock()
+		worker.cached = cachedManifest{object: obj, bucket: run.ReportBucket, data: &manifest}
+		worker.manifestMu.Unlock()
+	}
+	return &manifest, nil
+}
+
+func validateParts(manifest *Manifest) error {
+	keys := make(map[string]struct{}, len(manifest.Parts))
 	var count int64
 	for _, part := range manifest.Parts {
-		if part.Rows < 1 || part.Rows > partSize {
-			return nil, errors.New("invalid part size")
+		if part.Key == "" || part.Rows < 1 || part.Rows > partSize || part.First > part.Last {
+			return errors.New("invalid report part")
 		}
+		if _, exists := keys[part.Key]; exists {
+			return errors.New("duplicate report object")
+		}
+		keys[part.Key] = struct{}{}
 		count += int64(part.Rows)
 	}
 	if count != manifest.Summary.Rows {
-		return nil, errors.New("invalid report coverage")
+		return errors.New("invalid report coverage")
 	}
-	return &manifest, nil
+	return nil
 }
 
 type visit func(*Payment, int64) error
@@ -133,7 +155,7 @@ func (worker *Reporter) walkS3(ctx context.Context, run *models.Run, manifest *M
 		if err != nil {
 			return err
 		}
-		rows, err := parquet.Read[Payment](bytes.NewReader(data), int64(len(data)))
+		rows, err := decodeRows[Payment](data, int64(part.Rows))
 		if err != nil || len(rows) != part.Rows {
 			return errors.New("invalid Parquet part")
 		}
@@ -232,6 +254,8 @@ func (worker *Reporter) servePayments(web *gin.Context, route string, run *model
 		if web.Writer.Written() {
 			panic(http.ErrAbortHandler)
 		}
+		web.Writer.Header().Del("Content-Disposition")
+		web.Writer.Header().Del("Content-Type")
 		web.Status(503)
 	}
 }

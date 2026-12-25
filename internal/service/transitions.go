@@ -25,7 +25,7 @@ func (s *Service) HandleResult(ctx context.Context, event *events.Result) error 
 		if err := validateProgress(event); err != nil {
 			return err
 		}
-		return s.transition(ctx, event, false)
+		return s.transition(ctx, event, false, "")
 	}
 	if event.Status != "success" && event.Status != "error" {
 		return fmt.Errorf("%w: status must be success or error", models.ErrInvalid)
@@ -34,16 +34,16 @@ func (s *Service) HandleResult(ctx context.Context, event *events.Result) error 
 		(strings.TrimSpace(event.ErrorCode) == "" || strings.TrimSpace(event.Error) == "") {
 		return fmt.Errorf("%w: error requires error_code and error", models.ErrInvalid)
 	}
-	return s.transition(ctx, event, false)
+	return s.transition(ctx, event, false, "")
 }
 func (s *Service) expire(ctx context.Context, id string) error {
-	return s.transition(ctx, &events.Result{TaskID: id, Status: "error", Error: "worker deadline exceeded"}, true)
+	return s.transition(ctx, &events.Result{TaskID: id, Status: "error", Error: "worker deadline exceeded"}, true, "")
 }
-func (s *Service) transition(ctx context.Context, event *events.Result, expired bool) error {
+func (s *Service) transition(ctx context.Context, event *events.Result, expired bool, verifier string) error {
 	start := time.Now()
 	var accepted *models.Task
 	err := s.repo.WithinTx(ctx, func(ctx context.Context) error {
-		return s.applyTransition(ctx, event, expired, &accepted)
+		return s.applyTransition(ctx, event, expired, verifier, &accepted)
 	})
 	if err == nil && accepted != nil {
 		s.logTiming("accepted_s3", accepted)
@@ -77,11 +77,11 @@ func (s *Service) applyResult(ctx context.Context, run *models.Run, batch *model
 	if err := s.repo.SaveBatch(ctx, batch); err != nil {
 		return err
 	}
-	remaining, err := s.repo.RemainingBatches(ctx, run.ID)
+	remaining, err := s.repo.HasRemainingBatches(ctx, run.ID)
 	if err != nil {
 		return err
 	}
-	if remaining == 0 {
+	if !remaining {
 		if run.ReportBucket != "" {
 			run.State = models.Reporting
 			run.ResultsReady = false
@@ -133,35 +133,61 @@ func (s *Service) recordProgress(ctx context.Context, event *events.Result, task
 }
 
 func (s *Service) acceptManifest(ctx context.Context, event *events.Result) error {
+	const verifyTimeout = 4 * time.Minute
 	delivery, err := s.repo.GetTask(ctx, event.TaskID)
-	if errors.Is(err, models.ErrNotFound) {
+	if errors.Is(err, models.ErrNotFound) || (err == nil && delivery.State == "done") {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if delivery.State == "done" {
-		return nil
-	}
-	run, err := s.repo.GetRun(ctx, delivery.Task.RunID)
-	if err != nil || run.State != models.Running {
+	verifier := uuid.NewString()
+	var run *models.Run
+	claimed := false
+	err = s.repo.WithinTx(ctx, func(ctx context.Context) error {
+		var err error
+		run, err = s.repo.LockRun(ctx, delivery.Task.RunID)
+		if err != nil || run.State != models.Running {
+			return err
+		}
+		delivery, err = s.repo.GetTask(ctx, event.TaskID)
+		if err != nil || delivery.State == "done" {
+			return err
+		}
+		if !run.Native || s.cfg.Verify == nil {
+			return models.ErrInvalid
+		}
+		claimed, err = s.repo.ClaimVerification(ctx, event.TaskID, verifier, verifyTimeout+time.Minute)
+		if err == nil && !claimed {
+			return errors.New("result verification already in progress")
+		}
+		return err
+	})
+	if err != nil || !claimed {
 		return err
 	}
-	if !run.Native || s.cfg.Verify == nil {
-		return models.ErrInvalid
-	}
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := s.repo.ReleaseVerification(cleanup, event.TaskID, verifier); err != nil {
+			s.log.Warn("release result verification", "task_id", event.TaskID, "error", err)
+		}
+	}()
+
 	started := time.Now()
-	verified, err := s.cfg.Verify(ctx, run, &delivery.Task, event.Manifest)
+	work, cancel := context.WithTimeout(ctx, verifyTimeout)
+	defer cancel()
+	verified, err := s.cfg.Verify(work, run, &delivery.Task, event.Manifest)
+	s.log.Info("verify_s3", "run_id", run.ID, "task_id", event.TaskID, "verify_us", time.Since(started).Microseconds(), "success", err == nil)
 	if err != nil {
 		return err
 	}
-	s.log.Info("verify_s3", "run_id", run.ID, "task_id", event.TaskID, "verify_us", time.Since(started).Microseconds())
 	copyEvent := *event
 	copyEvent.Manifest = verified
-	return s.transition(ctx, &copyEvent, false)
+	return s.transition(work, &copyEvent, false, verifier)
 }
 
-func (s *Service) applyTransition(ctx context.Context, event *events.Result, expired bool, accepted **models.Task) error {
+func (s *Service) applyTransition(ctx context.Context, event *events.Result, expired bool, verifier string, accepted **models.Task) error {
 	run, delivery, err := s.lockDelivery(ctx, event.TaskID)
 	if err != nil || delivery == nil {
 		return err
@@ -169,7 +195,7 @@ func (s *Service) applyTransition(ctx context.Context, event *events.Result, exp
 	if run.State != models.Running || delivery.State == "done" {
 		return nil
 	}
-	if expired && (delivery.State != "sent" || !delivery.Expired) {
+	if expired && (delivery.State != "sent" || !delivery.Expired || delivery.Verifier != "") {
 		return nil
 	}
 	if event.Status == "progress" {
@@ -186,6 +212,9 @@ func (s *Service) applyTransition(ctx context.Context, event *events.Result, exp
 		return nil
 	}
 	if event.Manifest != nil && event.Status == "success" {
+		if verifier == "" || verifier != delivery.Verifier {
+			return errors.New("result verification lease lost")
+		}
 		*accepted = &delivery.Task
 	}
 	return s.finishCurrentTask(ctx, run, batch, &delivery.Task, event)

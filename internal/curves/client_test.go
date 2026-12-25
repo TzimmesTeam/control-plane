@@ -37,6 +37,9 @@ func TestFetchCurvesReturnsOriginalParquet(t *testing.T) {
 			if r.Method != http.MethodGet || r.URL.Path != "/gateway/team/curves" || r.Header.Get("Accept") != "application/octet-stream" {
 				t.Error("unexpected request", r.Method, r.URL, r.Header)
 			}
+			if r.Header.Get("X-Metabase-Apikey") != "test-key" {
+				t.Error("missing curves API key")
+			}
 			query := r.URL.Query()
 			if query.Get("format") != "parquet" || query.Get("snapshot_date") != date || query.Has("snapshot_date") != (date != "") {
 				t.Error("unexpected query", query)
@@ -47,7 +50,7 @@ func TestFetchCurvesReturnsOriginalParquet(t *testing.T) {
 			}
 		}))
 		t.Cleanup(server.Close)
-		client, err := New(server.URL+"/gateway/", "/team/curves")
+		client, err := New(server.URL+"/gateway/", "/team/curves", "test-key")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -65,17 +68,21 @@ func TestFetchCurvesRejectsUnusableResponses(t *testing.T) {
 		want   string
 	}{
 		{http.StatusServiceUnavailable, "down", "HTTP 503"},
+		{http.StatusForbidden, "denied", "HTTP 403"},
 		{http.StatusOK, "not parquet", "open curve Parquet"},
 		{http.StatusOK, strings.Repeat("x", maxParquetSize+1), "exceeds"},
 	} {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if _, present := r.Header[http.CanonicalHeaderKey("X-Metabase-Apikey")]; present {
+				t.Error("unexpected API key header")
+			}
 			w.WriteHeader(tc.status)
 			if _, err := w.Write([]byte(tc.data)); err != nil {
 				t.Error(err)
 			}
 		}))
 		t.Cleanup(server.Close)
-		client, err := New(server.URL, "/api/v1/curves")
+		client, err := New(server.URL, "/api/v1/curves", "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -97,5 +104,27 @@ func TestRejectsIncompleteOrAmbiguousCurves(t *testing.T) {
 	rows[0].DF = nil
 	if err := validateParquet(encodeParquet(t, rows)); err == nil || !strings.Contains(err.Error(), "null") {
 		t.Fatal("accepted a null discount factor", err)
+	}
+}
+
+func TestFetchCurvesRejectsCrossOriginRedirect(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("unexpected request to redirect target")
+	}))
+	defer target.Close()
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Metabase-Apikey") != "test-key" {
+			t.Error("missing key on configured origin")
+		}
+		http.Redirect(w, r, target.URL+r.URL.RequestURI(), http.StatusTemporaryRedirect)
+	}))
+	defer source.Close()
+
+	client, err := New(source.URL, "/curves", "test-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Fetch(t.Context(), "2026-12-01"); err == nil || !strings.Contains(err.Error(), "HTTP 307") {
+		t.Fatalf("cross-origin redirect: %v", err)
 	}
 }

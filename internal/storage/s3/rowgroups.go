@@ -68,10 +68,12 @@ func readFooter(reader io.ReaderAt, size int64) (*format.FileMetaData, error) {
 	if _, err := reader.ReadAt(header[:], 0); err != nil {
 		return nil, fmt.Errorf("read Parquet header: %w", err)
 	}
-	var trailer [trailerSize]byte
-	if _, err := reader.ReadAt(trailer[:], size-trailerSize); err != nil {
-		return nil, fmt.Errorf("read Parquet trailer: %w", err)
+	// A single bounded tail read usually contains both the trailer and footer.
+	tail := make([]byte, min(size-headerSize, 16<<10))
+	if _, err := reader.ReadAt(tail, size-int64(len(tail))); err != nil {
+		return nil, fmt.Errorf("read Parquet tail: %w", err)
 	}
+	trailer := tail[len(tail)-trailerSize:]
 	if string(header[:]) != "PAR1" || string(trailer[4:]) != "PAR1" {
 		return nil, fmt.Errorf("invalid prepared Parquet magic bytes")
 	}
@@ -79,9 +81,17 @@ func readFooter(reader io.ReaderAt, size int64) (*format.FileMetaData, error) {
 	if footerSize == 0 || footerSize > size-headerSize-trailerSize || footerSize > maxFooterSize {
 		return nil, fmt.Errorf("invalid or oversized prepared Parquet footer: %d bytes", footerSize)
 	}
-	footer := make([]byte, footerSize)
-	if _, err := reader.ReadAt(footer, size-trailerSize-footerSize); err != nil {
-		return nil, fmt.Errorf("read Parquet footer: %w", err)
+	cached := tail[:len(tail)-trailerSize]
+	var footer []byte
+	if footerSize <= int64(len(cached)) {
+		footer = cached[int64(len(cached))-footerSize:]
+	} else {
+		footer = make([]byte, footerSize)
+		prefix := footer[:len(footer)-len(cached)]
+		if _, err := reader.ReadAt(prefix, size-trailerSize-footerSize); err != nil {
+			return nil, fmt.Errorf("read Parquet footer: %w", err)
+		}
+		copy(footer[len(prefix):], cached)
 	}
 	var meta format.FileMetaData
 	if err := thrift.Unmarshal(&thrift.CompactProtocol{}, footer, &meta); err != nil {
@@ -93,7 +103,7 @@ func readFooter(reader io.ReaderAt, size int64) (*format.FileMetaData, error) {
 	return &meta, nil
 }
 
-func planRowGroups(ctx context.Context, runID string, reader io.ReaderAt, size int64, batchSize, maxBatches int) ([]models.Batch, error) {
+func planRowGroups(ctx context.Context, runID string, reader io.ReaderAt, size int64, batchSize, maxBatches, workerSlots int) ([]models.Batch, error) {
 	footer, err := readFooter(reader, size)
 	if err != nil {
 		return nil, err
@@ -113,7 +123,8 @@ func planRowGroups(ctx context.Context, runID string, reader io.ReaderAt, size i
 		first, count = end, 0
 		return nil
 	}
-	for i, group := range footer.RowGroups {
+	for i := range footer.RowGroups {
+		group := &footer.RowGroups[i]
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -122,7 +133,16 @@ func planRowGroups(ctx context.Context, runID string, reader io.ReaderAt, size i
 		}
 		rows := int(group.NumRows)
 		total += group.NumRows
-		if count > 0 && rows > 0 && rows > batchSize-count {
+		// Cut at the group boundary nearest the remaining rows per worker.
+		// Keep greedy packing if extra cuts could exceed the batch limit.
+		slots := min(workerSlots, maxBatches) - len(batches)
+		shareFull := false
+		if slots > 1 && (len(footer.RowGroups) <= maxBatches || footer.NumRows <= int64(batchSize)) {
+			remaining := int(footer.NumRows-total) + rows + count
+			target := 1 + (remaining-1)/slots
+			shareFull = count+rows/2 >= target || len(footer.RowGroups)-i < slots
+		}
+		if count > 0 && rows > 0 && (rows > batchSize-count || shareFull) {
 			if err := addBatch(i); err != nil {
 				return nil, err
 			}

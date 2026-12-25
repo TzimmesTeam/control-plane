@@ -110,7 +110,13 @@ type Task struct {
 	RowGroupCount int      `json:"row_group_count,omitempty"`
 	DealCount     int      `json:"deal_count,omitempty"`
 }
+type Publication struct {
+	Task  Task
+	Token string
+}
+
 type Delivery struct {
+	Verifier   string
 	Task       Task
 	State      string
 	LeaseUntil time.Time
