@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v7
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4.4.1
       - id: image
@@ -37,7 +37,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Publish auxiliary image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: tools/curves_mock
           file: tools/curves_mock/Dockerfile
@@ -49,7 +49,7 @@ jobs:
           cache-from: type=gha,scope=aux
           cache-to: type=gha,scope=aux,mode=max
           sbom: true
-      - uses: docker/build-push-action@v7.4.0
+      - uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile

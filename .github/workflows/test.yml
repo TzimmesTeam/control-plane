@@ -25,8 +25,8 @@ jobs:
     env:
       TEST_POSTGRES_DSN: postgres://postgres:integration@localhost:5432/postgres?sslmode=disable
     steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           repository: ${{ vars.INFRA_REPOSITORY || format('{0}/infrastructure', github.repository_owner) }}
           ref: bf8e02eae09f627ab086c37245255718bd45a036
